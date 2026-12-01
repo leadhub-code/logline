@@ -49,21 +49,37 @@ Known issues
   bytes equal the start of the new file is taken as our copy; no bytes are
   lost, but the old segment is not kept separately. The same comparison decides,
   after a failed rename, whether the destination already holds our data, so a
-  file that starts alike can be taken as the result of the rename.
+  file that starts alike can be taken as the result of the rename; this
+  includes a rename retried while adopting a rotated file at agent start, whose
+  first attempt compares up to 16 MiB instead.
 - **During a server outage, a new segment logs a traceback every second.** Its
   first connection is not retried with a backoff; the coordinator starts the
-  segment again every second instead. This happens at agent startup, and after
-  a sealing segment gives up on a deleted file.
+  segment again every second instead. This happens at agent startup (for a
+  path with rotated files to adopt, only after their adoption), and after a
+  sealing segment gives up on a deleted file. While this repeats, the
+  `shipping_delay` gauge stays at about a second, because every new segment
+  starts its own clock, and `shipping_lag` reports the whole file, because no
+  handshake has told the segment how much the server has.
+- **Adopting rotated files at agent start blocks the path until it is done.**
+  With the server unreachable, the live file of that path is not shipped and new
+  rotations are not noticed until the server is back (or the agent gives up on
+  the rotated file once it is deleted). The adopting segment reports no shipping
+  lag or delay meanwhile. Adoption runs only at start: rotated files left
+  behind later, e.g. when a sealing segment ends on an error, are not adopted
+  until the agent restarts.
 - **A rotation marker left over from an earlier rotation can be used for the
-  next one**, e.g. one created while the agent was not running, because the
-  agent takes any unconsumed `.lh-logrotate-waiting` name in the directory.
+  next one**, because the agent takes any unconsumed `.lh-logrotate-waiting`
+  name in the directory. Markers present when the agent starts are adopted or
+  consumed, so this needs a marker that appears later without a rotation the
+  agent sees.
   Sealing a segment under a name the server already holds overwrites that file
   (the server's rename replaces an existing destination). This happens even
   when the agent retries a failed rename after finding that the destination
   holds a different file.
 - **A segment sealed by a waiting marker drains forever** if the matching
   `.lh-logrotate-compressed` or `.lh-logrotate-uploaded` name never appears
-  (or is malformed); its file stays open on the agent.
+  (or is malformed); its file stays open on the agent. This includes segments
+  adopted at agent start.
 
 ### Server
 

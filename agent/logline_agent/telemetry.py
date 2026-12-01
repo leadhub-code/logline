@@ -33,11 +33,15 @@ _rotations = None
 _abandoned = None
 
 # Sources for the observable gauges. ``_files_watched_source`` is a callable
-# returning the live tail count; ``_lag_sources`` maps a token to a callable
-# returning a segment's current shipping lag in bytes. The gauge callbacks run
-# on the SDK's exporter thread while the event loop mutates these; that is
-# intentionally lock-free and tolerant of slightly stale reads (a snapshot of
-# the dict plus atomic int loads, never garbage).
+# returning the live tail count; ``_lag_sources`` maps a token to a pair of
+# callables returning a segment's shipping lag in bytes and shipping delay in
+# seconds. The gauge callbacks run on the SDK's exporter thread while the event
+# loop mutates these; that is intentionally lock-free and tolerant of slightly
+# stale reads. The lag callable calls fstat on the segment's file; if the file
+# is closed meanwhile it reports 0, and in the rare case that its descriptor
+# number is reused it reports another file's size for one sample. The agent's
+# own log counts towards the lag but not the delay, as it is shipped only once
+# a minute on purpose.
 _enabled = False
 _files_watched_source = None
 _lag_sources = {}
