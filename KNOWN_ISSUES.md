@@ -47,7 +47,9 @@ Known issues
   start alike (e.g. health-check lines in Docker logs). A server copy shorter
   than 50 bytes is compared only over its length, so a short old segment whose
   bytes equal the start of the new file is taken as our copy; no bytes are
-  lost, but the old segment is not kept separately.
+  lost, but the old segment is not kept separately. The same comparison decides,
+  after a failed rename, whether the destination already holds our data, so a
+  file that starts alike can be taken as the result of the rename.
 - **A rotation marker left over from an earlier rotation can be used for the
   next one**, e.g. one created while the agent was not running, because the
   agent takes any unconsumed `.lh-logrotate-waiting` name in the directory.
@@ -74,6 +76,14 @@ Known issues
 
 Deliberate decisions
 --------------------
+
+### Agent
+
+- **A rename the server keeps failing is retried forever**, with a backoff of
+  up to the reconnect maximum, e.g. when the server cannot write to the
+  destination directory. For a seal rename the new live segment waits until it
+  succeeds. The data stays on the agent's disk, and going on would leave the old
+  segment under the live name and break the naming of the rotated segments.
 
 ### Server limits
 
