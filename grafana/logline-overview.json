@@ -799,7 +799,7 @@
       "type": "timeseries",
       "id": 14,
       "title": "Protocol errors by type",
-      "description": "Protocol violations. offset_mismatch is an integrity alarm; bad_compression, bad_compressed_data and http_request point at misconfigured or misbehaving clients.",
+      "description": "Protocol violations. offset_mismatch is an integrity alarm; bad_compression, bad_compressed_data, frame_too_large, decompressed_too_large and http_request point at misconfigured or misbehaving clients.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"

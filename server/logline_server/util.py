@@ -1,4 +1,6 @@
-from asyncio import to_thread
+import gzip
+from io import BytesIO
+import lzma
 
 
 try:
@@ -25,8 +27,52 @@ ZSTD_AVAILABLE = zstd is not None
 ZstdError = zstd.ZstdError if ZSTD_AVAILABLE else _NoZstdError
 
 
-async def decompress_zst(compressed_data):
-    assert isinstance(compressed_data, bytes)
+# Upper bound on the memory the lzma decoder may reserve, mostly for the
+# dictionary whose size the compressed stream declares (up to 4 GiB). 128 MiB
+# decodes everything that `xz -9` (64 MiB dictionary) produces.
+lzma_memlimit = 128 * 1024 * 1024
+
+
+def open_gzip(fileobj):
+    return gzip.GzipFile(fileobj=fileobj, mode='rb')
+
+
+def open_zst(fileobj):
     if zstd is None:
         raise ZstdUnavailableError('Zstandard decompression is not available: neither compression.zstd nor backports.zstd can be imported')
-    return await to_thread(zstd.decompress, compressed_data)
+    return zstd.ZstdFile(fileobj)
+
+
+def read_limited(open_func, compressed_data, limit):
+    '''
+    Decompress ``compressed_data`` with the file reader that ``open_func``
+    opens on it. Return the decompressed bytes, or None if they would exceed
+    ``limit`` bytes. At most ``limit + 1`` bytes are ever decompressed, so the
+    output of a small frame with a huge compression ratio stays bounded.
+    '''
+    with open_func(BytesIO(compressed_data)) as f:
+        data = f.read(limit + 1)
+    return data if len(data) <= limit else None
+
+
+def lzma_read_limited(compressed_data, limit):
+    '''
+    Like ``read_limited`` for lzma (.xz or legacy .lzma), but also bound the
+    decoder memory by ``lzma_memlimit``, which LZMAFile cannot do. A stream
+    that needs more raises LZMAError. Concatenated streams are decoded. Unlike
+    lzma.decompress, data after the last stream that is not a valid stream is
+    an error, as it is for gzip and zstd, so that no part of a payload is
+    dropped silently.
+    '''
+    out = bytearray()
+    data = compressed_data
+    while True:
+        decompressor = lzma.LZMADecompressor(memlimit=lzma_memlimit)
+        out += decompressor.decompress(data, max_length=limit + 1 - len(out))
+        if len(out) > limit:
+            return None
+        if not decompressor.eof:
+            raise EOFError('Compressed data ended before the end-of-stream marker was reached')
+        data = decompressor.unused_data
+        if not data:
+            return bytes(out)
