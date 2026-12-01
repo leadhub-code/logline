@@ -13,6 +13,7 @@ import os
 from reprlib import repr as smart_repr
 from ssl import Purpose, create_default_context
 from time import monotonic as monotime
+import zlib
 
 from .configuration import Configuration, ConfigurationError
 from .telemetry import (
@@ -29,7 +30,7 @@ from .telemetry import (
     record_write_duration,
     shutdown_metrics,
 )
-from .util import decompress_zst
+from .util import ZstdError, ZstdUnavailableError, decompress_zst
 
 
 logger = getLogger(__name__)
@@ -237,13 +238,12 @@ async def serve_client(conf, reader, writer, dst_dir, target, prefix_length):
         while True:
             command, metadata, data = await recv_command(reader)
             if command == 'data':
+                # Decompress before the target is created, so that a malformed
+                # first frame never leaves a stray empty file behind.
+                data = await decompress_data(metadata, data)
                 if f is None:
                     # Lazily create the target on the first append. A new target
-                    # has length 0, so the first write must be at integer offset
-                    # 0. Validate before creating so a malformed first frame
-                    # never leaves a stray empty file behind.
-                    if not isinstance(metadata, dict):
-                        raise ProtocolError(f"Expected a JSON object as 'data' metadata, received {smart_repr(metadata)}")
+                    # has length 0, so the first write must be at integer offset 0.
                     offset = metadata.get('offset')
                     if not isinstance(offset, int) or isinstance(offset, bool) or offset != 0:
                         raise ProtocolError(
@@ -262,15 +262,17 @@ async def serve_client(conf, reader, writer, dst_dir, target, prefix_length):
             f.close()
 
 
-async def apply_data(f, dst_path, metadata, data):
-    '''Decompress, verify the offset, append and flush a single ``data`` frame.'''
+async def decompress_data(metadata, data):
+    '''Validate a ``data`` frame and return its decompressed payload.'''
     if not isinstance(data, bytes):
         raise ProtocolError(f"Expected a payload with the 'data' command, received {smart_repr(data)}")
     if not isinstance(metadata, dict):
         raise ProtocolError(f"Expected a JSON object as 'data' metadata, received {smart_repr(metadata)}")
     compression = metadata.get('compression')
-    if compression is not None:
-        t0 = monotime()
+    if compression is None:
+        return data
+    t0 = monotime()
+    try:
         if compression == 'gzip':
             data = await to_thread(gzip.decompress, data)
         elif compression == 'lzma':
@@ -280,7 +282,17 @@ async def apply_data(f, dst_path, metadata, data):
         else:
             record_protocol_error('bad_compression')
             raise ProtocolError(f'Unsupported compression method: {smart_repr(compression)}')
-        record_decompress_duration(compression, monotime() - t0)
+    except (OSError, EOFError, zlib.error, lzma.LZMAError, ZstdError) as e:
+        if isinstance(e, ZstdUnavailableError):
+            raise
+        record_protocol_error('bad_compressed_data')
+        raise ProtocolError(f'Failed to decompress {compression} data: {e!r}') from e
+    record_decompress_duration(compression, monotime() - t0)
+    return data
+
+
+async def apply_data(f, dst_path, metadata, data):
+    '''Verify the offset, append and flush the decompressed payload of a ``data`` frame.'''
     offset = metadata.get('offset')
     if not isinstance(offset, int) or isinstance(offset, bool):
         raise ProtocolError(f'Invalid data offset: {smart_repr(offset)}')

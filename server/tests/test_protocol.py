@@ -15,8 +15,9 @@ from types import SimpleNamespace
 
 from pytest import mark, raises
 
-from logline_server.main import ProtocolError, handle_client, handle_rename, sha1_b64, sha1_hex
-from logline_server.util import zstd
+from logline_server import util
+from logline_server.main import ProtocolError, decompress_data, handle_client, handle_rename, sha1_b64, sha1_hex
+from logline_server.util import ZstdUnavailableError, zstd
 
 
 CLIENT_TOKEN = 'secret'
@@ -238,10 +239,32 @@ def test_zst_frame_without_content_size_is_decompressed(tmp_path):
 
 
 def test_unsupported_compression_is_rejected(tmp_path):
+    with raises(ProtocolError, match='Unsupported compression method'):
+        run(decompress_data({'offset': 0, 'compression': 'brotli'}, b'hello'))
     conf = make_conf(tmp_path)
     writer = drive(conf, hello('app.log', b'2026'), data_frame(0, b'hello', compression='brotli'))
     assert [r[0] for r in replies(writer)] == ['ok']
-    assert (dst_dir(tmp_path) / 'app.log').read_bytes() == b''
+    assert not (dst_dir(tmp_path) / 'app.log').exists()
+
+
+@mark.parametrize('compression', ['gzip', 'lzma', 'zst'])
+def test_corrupt_compressed_data_is_rejected(tmp_path, compression):
+    with raises(ProtocolError, match='Failed to decompress'):
+        run(decompress_data({'offset': 0, 'compression': compression}, b'not compressed'))
+    conf = make_conf(tmp_path)
+    writer = drive(conf, hello('app.log', b'2026'), data_frame(0, b'not compressed', compression=compression))
+    assert [r[0] for r in replies(writer)] == ['ok']
+    assert not (dst_dir(tmp_path) / 'app.log').exists()
+
+
+def test_zst_without_zstd_support_fails_only_zst_frames(tmp_path, monkeypatch):
+    monkeypatch.setattr(util, 'zstd', None)
+    with raises(ZstdUnavailableError):
+        run(decompress_data({'offset': 0, 'compression': 'zst'}, zstd.compress(b'hello')))
+    conf = make_conf(tmp_path)
+    writer = drive(conf, hello('app.log', b'2026'), data_frame(0, gzip.compress(b'2026 hello'), compression='gzip'))
+    assert [r[0] for r in replies(writer)] == ['ok', 'ok']
+    assert (dst_dir(tmp_path) / 'app.log').read_bytes() == b'2026 hello'
 
 
 # --- handle_rename unit tests ---------------------------------------------
