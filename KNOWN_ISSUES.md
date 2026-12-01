@@ -1,0 +1,105 @@
+Known issues and deliberate decisions
+=====================================
+
+This file lists problems we know about but have not fixed yet, and behaviour
+that looks like a problem but is intentional. Code reviews should not report
+these again; if one of them becomes worth fixing, move it into an issue or a
+pull request and remove it from here.
+
+Known issues
+------------
+
+### Tests
+
+- **The e2e tests start the agent after a fixed `sleep(.1)`** instead of waiting
+  until the server listens (`e2e_tests/tests/test_e2e.py`, `test_tls.py`). If
+  the server is not ready, the agent's first connection fails with a traceback
+  in the test log and the agent tries again a second later, so this has not
+  caused failures, but on a very slow machine a test could still time out.
+
+### CI
+
+- **Two separate test workflows.** `python-tests.yml` and `e2e-tests.yml` could
+  be one workflow with a single summary job, so that
+  branch protection requires one stable check instead of a check name per matrix
+  entry.
+- **The uv version in CI is not pinned.** `astral-sh/setup-uv` installs the
+  latest uv, while the server image pins it (`server/Dockerfile`).
+- **Tests run only on Linux.** The agent is meant to be OS independent, but there
+  is no macOS job.
+- **The Docker build has no layer cache** and rebuilds from scratch on every run.
+
+### Agent
+
+- **Rotation by truncating the file in place is not supported**, e.g.
+  logrotate's `copytruncate`. The agent detects a rotation only by a new inode
+  at the path, so after a truncation it keeps reading at its old offset: it
+  ships nothing until the file grows past it again, and the content before that
+  offset is lost. Docker's `json-file` driver
+  is not affected: it always creates a new file.
+- **A rotation marker left over from an earlier rotation can be used for the
+  next one**, e.g. one created while the agent was not running, because the
+  agent takes any unconsumed `.lh-logrotate-waiting` name in the directory.
+- **A segment sealed by a waiting marker drains forever** if the matching
+  `.lh-logrotate-compressed` or `.lh-logrotate-uploaded` name never appears
+  (or is malformed); its file stays open on the agent.
+
+### Server
+
+- **Some protocol errors are not counted in the protocol error metric.** Only
+  `offset_mismatch`, `bad_compression`, `bad_compressed_data`, `bad_frame`,
+  `frame_too_large`, `frame_timeout`, `decompressed_too_large` and
+  `http_request` are recorded. Errors found after a handshake has been parsed,
+  such as a wrong first command, a missing header field or a handshake carrying
+  a data payload, are only logged. Authentication failures and failed renames
+  have metrics of their own.
+- **A `zst` frame on a server without zstd support** (a Python 3.14+ build
+  without `compression.zstd`) ends with a logged traceback instead of a protocol
+  error, and is not counted. The server warns about the missing support at
+  startup.
+- **Compression methods differ in strictness.** An empty payload is accepted for
+  gzip but rejected for lzma and zstd; trailing zero bytes are accepted for gzip
+  only. Valid input from the agent (gzip) is not affected.
+
+Deliberate decisions
+--------------------
+
+### Server limits
+
+- **`max_connections` bounds file descriptors, not memory.** An authenticated
+  client can have a frame of up to 16 MiB in flight per connection. Clients must
+  authenticate with a token, so this is accepted.
+- **A connection is counted against `max_connections` only after its TLS
+  handshake.** The handshake is limited to 15 s (`ssl_handshake_timeout` in
+  `server/logline_server/main.py`) instead.
+- **An authenticated connection may stay idle between frames for any time**,
+  because the agent sends data only when a log file grows. The first command
+  must arrive within 30 s (`handshake_timeout`), and once the command line of a
+  frame has arrived, the rest of the frame must arrive within 5 minutes
+  (`frame_read_timeout`). Reading a command line has no timeout of its own, but
+  it is limited to 64 KiB.
+- **Decompressing one frame can use much more memory than the 16 MiB output
+  limit**: the compressed input (up to 16 MiB), about two copies of the output,
+  and for lzma and zstd up to 128 MiB of decoder state (see below). It is
+  bounded, and decompression runs in the default thread pool, which limits how
+  many frames are decompressed at once.
+- **zstd uses the decoder's default window limit (128 MiB)**, the same bound as
+  the lzma decoder memory limit (`lzma_memlimit` in
+  `server/logline_server/util.py`); both decode everything that common
+  compressors produce at their highest levels. Streams that need more, such as
+  zstd `--long=28` and above or xz with a dictionary over about 128 MiB, are
+  rejected.
+- **Data after the last lzma stream is an error**, unlike `lzma.decompress`,
+  which ignores it. gzip (apart from trailing zero bytes) and zstd reject it
+  too, and no part of a payload is dropped silently.
+- **Deeply nested JSON metadata is a protocol error on Python versions that raise
+  `RecursionError` for it, and is parsed on Python 3.14+.** Metadata is limited
+  to 64 KiB either way.
+
+### CI
+
+- **The free-threaded Python 3.15t jobs run without the `otel` extra.** grpcio
+  has no free-threaded wheels and its extension re-enables the GIL at import.
+  The jobs turn the `RuntimeWarning` about a re-enabled GIL into an error.
+- **Lint runs once, in a separate job**, not in every matrix job: ruff takes its
+  target version from `requires-python`, not from the interpreter.
