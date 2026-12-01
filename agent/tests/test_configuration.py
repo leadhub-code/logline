@@ -61,8 +61,8 @@ def test_tls_section_with_all_keys_commented_out(temp_dir):
     assert not conf.use_tls
 
 
-def test_abandon_deleted_files_after_seconds_defaults_to_six_hours(temp_dir):
-    assert load_conf(temp_dir, BASE_CONF).abandon_deleted_files_after_seconds == 6 * 3600
+def test_abandon_deleted_files_after_seconds_defaults_to_two_hours(temp_dir):
+    assert load_conf(temp_dir, BASE_CONF).abandon_deleted_files_after_seconds == 2 * 3600
 
 
 def test_abandon_deleted_files_after_seconds_can_be_set(temp_dir):

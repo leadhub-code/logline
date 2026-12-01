@@ -96,7 +96,7 @@ Deliberate decisions
   name and break the names of the rotated segments. Once the file is deleted,
   the rule below applies.
 - **The agent gives up on a deleted file that it cannot ship** for
-  `abandon_deleted_files_after_seconds` (6 hours by default), e.g. a rotated log
+  `abandon_deleted_files_after_seconds` (2 hours by default), e.g. a rotated log
   that the rotation tool removed during a long server outage. Holding the file
   open would keep its disk space in use; giving up loses the part of the file
   the server does not have yet, which exists nowhere else any more. It is logged

@@ -131,7 +131,7 @@ class Configuration:
         # a long server outage could fill the agent's disk. Giving up loses the
         # rest of that file, which exists nowhere else any more.
         self.abandon_deleted_files_after_seconds = parse_positive_number(
-            cfg.get('abandon_deleted_files_after_seconds', 6 * 3600), 'abandon_deleted_files_after_seconds')
+            cfg.get('abandon_deleted_files_after_seconds', 2 * 3600), 'abandon_deleted_files_after_seconds')
 
         metrics_cfg = cfg.get('metrics') or {}
         self.metrics_enabled = bool(metrics_cfg.get('enabled'))
