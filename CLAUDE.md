@@ -105,6 +105,13 @@ Replace `#N` with the parent PR's number and `<base-branch>` with its head
 branch, and set the PR base accordingly (`gh pr create --base <base-branch>`).
 Use this one style consistently; do not invent per-PR variants.
 
+# Known issues
+
+[KNOWN_ISSUES.md](KNOWN_ISSUES.md) lists known problems that are not fixed yet
+and behaviour that is intentional. Read it before a code review and do not
+report what it already covers. When you decide not to fix a review finding,
+add it there.
+
 # Agent workflow
 
 When you finish a coherent unit of work (a task, or a change you would
