@@ -1,5 +1,5 @@
 from argparse import ArgumentParser
-from asyncio import TimeoutError, run, start_server, to_thread, wait_for
+from asyncio import run, start_server, to_thread, wait_for
 from base64 import b64encode
 from functools import partial
 import gzip
@@ -33,6 +33,11 @@ from .telemetry import (
 from .util import ZSTD_AVAILABLE, ZstdError, lzma_read_limited, open_gzip, open_zst, read_limited
 
 
+try:
+    import resource
+except ImportError:  # not on Unix
+    resource = None
+
 logger = getLogger(__name__)
 
 # How long to wait for a freshly connected client to send its initial command
@@ -54,6 +59,11 @@ max_decompressed_size = 16 * 1024 * 1024
 # within this time, so that a stalled client cannot hold a partly read frame in
 # memory forever. Idle time between frames is not limited.
 frame_read_timeout = 300
+
+# Time limit for the TLS handshake. Connections are counted against
+# max_connections only after it, so it bounds how long a client can hold a
+# socket without being counted. asyncio's default is 60 s.
+ssl_handshake_timeout = 15
 
 # Largest number of digits accepted for a size in a command line, to reject
 # absurd values before converting them to int.
@@ -145,6 +155,7 @@ async def create_server(conf):
         partial(handle_limited_client, conf, limiter),
         conf.bind_host, conf.bind_port,
         ssl=ssl_context,
+        ssl_handshake_timeout=ssl_handshake_timeout if ssl_context else None,
         reuse_port=conf.reuse_port)
 
 
@@ -153,22 +164,26 @@ def ensure_open_files_limit(max_connections):
     Raise the soft limit of open files if needed for ``max_connections``. Every
     connection can hold a socket and a target file open.
     '''
-    try:
-        import resource
-    except ImportError:
+    if resource is None:
         return  # not on Unix
     needed = 2 * max_connections + 100
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     if soft == resource.RLIM_INFINITY or soft >= needed:
         return
     new_soft = needed if hard == resource.RLIM_INFINITY else min(needed, hard)
-    if new_soft > soft:
+    # An unlimited hard limit can still be capped by the system, e.g. by
+    # OPEN_MAX (10240) on macOS, so fall back to that before giving up.
+    for candidate in (new_soft, min(new_soft, 10240)):
+        if candidate <= soft:
+            continue
         try:
-            resource.setrlimit(resource.RLIMIT_NOFILE, (new_soft, hard))
-            logger.debug('Raised the open files limit from %d to %d', soft, new_soft)
-            soft = new_soft
+            resource.setrlimit(resource.RLIMIT_NOFILE, (candidate, hard))
         except (ValueError, OSError) as e:
-            logger.debug('Failed to raise the open files limit to %d: %r', new_soft, e)
+            logger.debug('Failed to raise the open files limit to %d: %r', candidate, e)
+            continue
+        logger.debug('Raised the open files limit from %d to %d', soft, candidate)
+        soft = candidate
+        break
     if soft < needed:
         logger.warning(
             'The open files limit (%d) is lower than the %d that max_connections %d can need; '
@@ -278,7 +293,7 @@ async def handle_client(conf, reader, writer):
         logger.debug('Client closed connection')
     except ProtocolError as e:
         # The client is at fault; a traceback of the server would not help.
-        logger.warning('Protocol error from %s: %s', addr, e)
+        logger.error('Protocol error from %s: %s', addr, e)
         result = 'error'
     except Exception as e:
         logger.exception('Failed to handle client: %r', e)
@@ -512,7 +527,7 @@ def build_destination_dir(destination_directory, hostname, directory):
 
 def check_client_auth(conf, header_auth):
     if not header_auth:
-        raise Exception('No auth info received in header')
+        raise AuthError('No auth info received in header')
     client_token = header_auth.get('client_token')
     if client_token:
         if not isinstance(client_token, str):
@@ -521,8 +536,8 @@ def check_client_auth(conf, header_auth):
         if sha1_hex(ct_bytes) in conf.client_token_hashes:
             logger.debug('Client token verified with SHA1 hash %s', sha1_hex(ct_bytes))
             return
-        raise Exception(f'Unknown client token; hash: {sha1_hex(ct_bytes)}')
-    raise Exception('Client token was not received in header')
+        raise AuthError(f'Unknown client token; hash: {sha1_hex(ct_bytes)}')
+    raise AuthError('Client token was not received in header')
 
 
 class ConnectionClosed (Exception):
@@ -534,6 +549,10 @@ class ProtocolError (Exception):
 
 
 class ReceivedHTTPRequestError (ProtocolError):
+    pass
+
+
+class AuthError (ProtocolError):
     pass
 
 

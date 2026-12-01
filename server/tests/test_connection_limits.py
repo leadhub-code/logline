@@ -5,7 +5,9 @@ command lines or metadata that cannot be parsed.
 '''
 
 from asyncio import StreamReader, run
-from logging import WARNING
+import json
+from logging import ERROR, WARNING
+from types import SimpleNamespace
 
 from pytest import fixture, raises
 
@@ -120,23 +122,92 @@ def test_frame_that_stops_arriving_times_out(monkeypatch, protocol_errors):
     assert protocol_errors == ['frame_timeout']
 
 
-def test_open_files_limit_warning(caplog):
-    ensure_open_files_limit(10)
+class FakeResource:
+    RLIMIT_NOFILE = 7
+    RLIM_INFINITY = -1
+
+    def __init__(self, soft, hard, max_settable=None):
+        self.limits = (soft, hard)
+        self.max_settable = max_settable
+
+    def getrlimit(self, which):
+        return self.limits
+
+    def setrlimit(self, which, limits):
+        if self.max_settable is not None and limits[0] > self.max_settable:
+            raise ValueError('not allowed')
+        self.limits = limits
+
+
+def test_open_files_limit_is_raised_when_allowed(monkeypatch, caplog):
+    fake = FakeResource(1024, 524288)
+    monkeypatch.setattr(main, 'resource', fake)
+    ensure_open_files_limit(10000)
+    assert fake.limits == (20100, 524288)
     assert 'open files limit' not in caplog.text
+
+
+def test_open_files_limit_falls_back_to_open_max(monkeypatch, caplog):
+    # macOS: unlimited hard limit, but the soft limit cannot exceed OPEN_MAX.
+    fake = FakeResource(256, FakeResource.RLIM_INFINITY, max_settable=10240)
+    monkeypatch.setattr(main, 'resource', fake)
     with caplog.at_level(WARNING):
-        ensure_open_files_limit(10 ** 9)
-    assert 'open files limit' in caplog.text
+        ensure_open_files_limit(10000)
+    assert fake.limits == (10240, FakeResource.RLIM_INFINITY)
+    assert 'open files limit (10240) is lower than the 20100' in caplog.text
+
+
+def test_open_files_limit_warning_when_hard_limit_is_too_low(monkeypatch, caplog):
+    fake = FakeResource(1024, 4096)
+    monkeypatch.setattr(main, 'resource', fake)
+    with caplog.at_level(WARNING):
+        ensure_open_files_limit(10000)
+    assert fake.limits == (4096, 4096)
+    assert 'open files limit (4096)' in caplog.text
+
+
+class ReplyWriter:
+    def __init__(self):
+        self.buffer = bytearray()
+
+    def get_extra_info(self, name):
+        return ('127.0.0.1', 12345)
+
+    def write(self, data):
+        self.buffer.extend(data)
+
+    async def drain(self):
+        pass
+
+    def close(self):
+        pass
+
+
+def run_handle_client(conf, data):
+    async def go():
+        reader = StreamReader()
+        reader.feed_data(data)
+        reader.feed_eof()
+        await main.handle_client(conf, reader, ReplyWriter())
+    run(go())
 
 
 def test_protocol_errors_are_logged_without_traceback(tmp_path, caplog):
-    from types import SimpleNamespace
-
-    from test_protocol import FakeReader
-    from test_protocol import FakeWriter as ReplyWriter
-
     conf = SimpleNamespace(destination_directory=tmp_path, client_token_hashes=set())
-    with caplog.at_level(WARNING):
-        run(main.handle_client(conf, FakeReader(b'hello\n'), ReplyWriter()))
+    run_handle_client(conf, b'hello\n')
     records = [r for r in caplog.records if 'Protocol error' in r.getMessage()]
+    assert len(records) == 1
+    assert records[0].levelno == ERROR
+    assert records[0].exc_info is None
+
+
+def test_auth_failures_are_logged_without_traceback(tmp_path, caplog):
+    conf = SimpleNamespace(destination_directory=tmp_path, client_token_hashes={'0' * 40})
+    header = json.dumps({
+        'hostname': 'host.example.com', 'directory': '/var/log', 'target': 'app.log',
+        'prefix': {'length': 0, 'sha1': ''}, 'auth': {'client_token': 'wrong'},
+    }).encode()
+    run_handle_client(conf, b'logline-agent-v1 %d\n' % len(header) + header)
+    records = [r for r in caplog.records if 'Unknown client token' in r.getMessage()]
     assert len(records) == 1
     assert records[0].exc_info is None
