@@ -38,7 +38,8 @@ flowchart LR
 Features
 --------
 
-- **Live tailing** – new lines show up on the server within about a second.
+- **Live tailing** – new lines show up on the server within about a second
+  (after a rotation, the new file starts streaming about 10 seconds later).
 - **Rotation-aware** – follows files across rotations and keeps the rotated
   segments on the server; optional [rotation markers](#rotation-markers) let a
   rotation tool choose their names, and self-rotating sources such as Docker's
@@ -102,7 +103,8 @@ Run the agent on each machine:
 logline-agent --server logs.example.com:5645 --token-file client-token --scan '/var/log/*.log'
 ```
 
-This minimal setup sends the token and the logs in plaintext. For anything
+`--server` always needs both the host and the port. This minimal setup sends the
+token and the logs in plaintext. For anything
 beyond a trusted network enable TLS: `--tls-cert` and `--tls-key` on the
 server, `--tls` (or `--tls-cert <ca.pem>` for a self-signed certificate) on the
 agent.
@@ -119,13 +121,19 @@ docker build -t logline-server server
 docker run -p 5645:5645 -v /srv/logline:/data logline-server --dest /data --client-token-hash <sha1-hex>
 ```
 
+With a config file, mount it and point `CONF_FILE` at it, for example
+`-v /etc/logline:/conf -e CONF_FILE=/conf/server.yaml`. To export metrics from
+the container, set `metrics.endpoint` (or `OTEL_EXPORTER_OTLP_ENDPOINT`) to
+the collector, since `localhost` is the container itself.
+
 How the mirror looks
 --------------------
 
 The server stores every file under `<dest>/<hostname>/<mangled-directory>/`,
 where `<hostname>` is what `socket.getfqdn()` returns on the agent's machine
-and `<mangled-directory>` is the resolved (symlink-free) source directory with
-every `/` replaced with `~`. For example:
+and `<mangled-directory>` is the directory of the resolved (symlink-free) source
+file path with every `/` replaced with `~` (so a symlinked log is mirrored under
+its target's directory and name). For example:
 
 ```
 /srv/logline/                                         ← dest
@@ -246,7 +254,10 @@ provisioning a new agent.
 The TCP connection can be encrypted with TLS, using for example a certificate
 from Let's Encrypt or a self-signed one. Enable it on both sides: on the server
 with `tls.cert` and `tls.key`, on the agent with `tls.enabled` (plus `tls.cert`
-when the server's certificate is not trusted by the system).
+when the server's certificate is not trusted by the system). The agent checks
+that the certificate matches the host name given in `server`, so a self-signed
+certificate needs that name in its subject alternative names. A `tls.cert` on
+the agent replaces the system trust store instead of adding to it.
 
 Rotation
 --------
@@ -273,6 +284,11 @@ sequenceDiagram
     A->>S: new connection: stream the new inode into foo.log
     A->>S: old connection: drain the rest of the old inode,<br/>close it after 10 minutes without growth
 ```
+
+The rotation must move the log aside (or delete it) and create a new file, so
+that a new inode appears at the path. Rotation by truncating the file in place,
+such as logrotate's `copytruncate`, is not supported: the agent does not notice
+it and keeps reading at its old offset.
 
 Before sealing, the agent waits up to about 10 seconds for an optional
 [rotation marker](#rotation-markers); without one, the new file starts
@@ -315,8 +331,9 @@ Ephemeral log sources
 
 Some sources rotate on their own, without any rotation markers – most
 notably Docker's `json-file` logging driver
-(`/var/lib/docker/containers/<id>/<id>-json.log`), which self-rotates every few
-minutes. Each such markerless rotation is sealed server-side as an *orphan*, and
+(`/var/lib/docker/containers/<id>/<id>-json.log`), which rotates by itself
+whenever the file reaches its `max-size` log option (without `max-size` it does
+not rotate at all). Each such markerless rotation is sealed server-side as an *orphan*, and
 by default every orphan gets a unique timestamped name, so they accumulate
 unboundedly per source.
 
@@ -342,7 +359,7 @@ Scaling the server
 
 A single server instance is single-threaded. To use more CPU cores you can run
 multiple instances listening on the same address by passing the `--reuse-port`
-option (which sets the `SO_REUSEPORT` socket option, available on Linux). The
+option (which sets the `SO_REUSEPORT` socket option). On Linux the
 kernel then load-balances incoming connections across all instances. In Docker,
 run the instances with `--network=host` so they share the host's network stack.
 

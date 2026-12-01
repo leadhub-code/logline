@@ -29,6 +29,21 @@ Known issues
   is no macOS job.
 - **The Docker build has no layer cache** and rebuilds from scratch on every run.
 
+### Agent
+
+- **Rotation by truncating the file in place is not supported**, e.g.
+  logrotate's `copytruncate`. The agent detects a rotation only by a new inode
+  at the path, so after a truncation it keeps reading at its old offset: it
+  ships nothing until the file grows past it again, and the content before that
+  offset is lost. Docker's `json-file` driver
+  is not affected: it always creates a new file.
+- **A rotation marker left over from an earlier rotation can be used for the
+  next one**, e.g. one created while the agent was not running, because the
+  agent takes any unconsumed `.lh-logrotate-waiting` name in the directory.
+- **A segment sealed by a waiting marker drains forever** if the matching
+  `.lh-logrotate-compressed` or `.lh-logrotate-uploaded` name never appears
+  (or is malformed); its file stays open on the agent.
+
 ### Server
 
 - **Some protocol errors are not counted in the protocol error metric.** Only
