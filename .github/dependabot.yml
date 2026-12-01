@@ -1,0 +1,43 @@
+# Dependabot keeps the SHA-pinned GitHub Actions, the uv lockfiles and the
+# server's base images up to date. Updates are grouped per ecosystem to keep
+# the number of pull requests low, and new releases wait a week before they
+# are proposed.
+
+version: 2
+
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: ci
+    groups:
+      github-actions:
+        patterns: ["*"]
+
+  - package-ecosystem: uv
+    directories:
+      - /agent
+      - /server
+      - /e2e_tests
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: build
+    groups:
+      python:
+        patterns: ["*"]
+
+  - package-ecosystem: docker
+    directory: /server
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: build
