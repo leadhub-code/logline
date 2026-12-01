@@ -17,6 +17,7 @@ def make_args(**overrides):
         tls_key_password_file=None,
         client_token_hash=['dummyhash'],
         reuse_port=False,
+        max_connections=None,
     )
     args.update(overrides)
     return Namespace(**args)
@@ -116,3 +117,22 @@ def test_tls_section_with_all_keys_commented_out(tmp_path):
         'tls:\n  # cert: cert.pem\n')
     conf = Configuration(args=make_args(conf=str(cfg_path)))
     assert conf.use_tls is False
+
+
+def test_max_connections_default():
+    assert Configuration(args=make_args()).max_connections == 10000
+
+
+def test_max_connections_from_config_file_and_cli(tmp_path):
+    cfg_path = tmp_path / 'conf.yaml'
+    cfg_path.write_text('max_connections: 500\n')
+    assert Configuration(args=make_args(conf=str(cfg_path))).max_connections == 500
+    assert Configuration(args=make_args(conf=str(cfg_path), max_connections=20)).max_connections == 20
+
+
+@pytest.mark.parametrize('value', ['0', '-1', 'many', 'true'])
+def test_invalid_max_connections_is_rejected(tmp_path, value):
+    cfg_path = tmp_path / 'conf.yaml'
+    cfg_path.write_text(f'max_connections: {value}\n')
+    with pytest.raises(ConfigurationError, match='max_connections'):
+        Configuration(args=make_args(conf=str(cfg_path)))

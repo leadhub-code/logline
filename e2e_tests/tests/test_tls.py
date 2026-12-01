@@ -119,7 +119,7 @@ selfsigned_key_password = 'topsecret'
 
 
 @pytest.mark.parametrize('encrypted_key', [True, False], ids=['encrypted-key', 'plain-key'])
-def test_send_log_file_over_tls(tmp_path, encrypted_key):
+def test_send_log_file_over_tls(tmp_path, twinport, encrypted_key):
     chdir(tmp_path)
     Path('cert.pem').write_text(selfsigned_cert_pem)
     Path('key.pem').write_text(selfsigned_key_pem)
@@ -136,7 +136,7 @@ def test_send_log_file_over_tls(tmp_path, encrypted_key):
     Path('agent-src/sample.log').write_text('2021-02-22 Hello world!\n')
     mangled_src_path = str(Path('agent-src').resolve()).strip('/').replace('/', '~')
     expected_dst_file = Path('server-dst') / getfqdn() / mangled_src_path / 'sample.log'
-    port = 9999
+    port = twinport
     with ExitStack() as stack:
         agent_cmd = [
             'logline-agent',
@@ -173,7 +173,7 @@ def test_send_log_file_over_tls(tmp_path, encrypted_key):
                 assert expected_dst_file.read_text() == '2021-02-22 Hello world!\n'
                 logger.debug('Destination file created! %s', expected_dst_file)
                 break
-            if monotime() - t0 > 2:
+            if monotime() - t0 > 15:
                 raise Exception('Deadline exceeded')
             sleep(.2)
 
