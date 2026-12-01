@@ -11,9 +11,11 @@ from asyncio import IncompleteReadError, run
 import gzip
 import json
 import lzma
+import struct
+import tracemalloc
 from types import SimpleNamespace
 
-from pytest import mark, raises
+from pytest import fixture, mark, raises
 
 from logline_server import main, util
 from logline_server.main import ProtocolError, decompress_data, handle_client, handle_rename, recv_command, sha1_b64, sha1_hex
@@ -288,18 +290,41 @@ def test_startup_warns_without_zstd_support(monkeypatch, caplog):
     assert 'Zstandard decompression is not available' in caplog.text
 
 
-def test_oversized_metadata_is_rejected_before_reading_it(tmp_path):
+@fixture
+def protocol_errors(monkeypatch):
+    errors = []
+    monkeypatch.setattr(main, 'record_protocol_error', errors.append)
+    return errors
+
+
+def test_frames_at_the_size_limits_are_accepted():
+    metadata = json.dumps({'pad': ''}).encode()
+    metadata = metadata[:-2] + b'x' * (main.max_metadata_size - len(metadata)) + b'"}'
+    assert len(metadata) == main.max_metadata_size
+    frame_bytes = b'data %d %d\n' % (len(metadata), main.max_data_size) + metadata + bytes(main.max_data_size)
+    command, parsed, data = run(recv_command(FakeReader(frame_bytes)))
+    assert (command, len(parsed['pad']), len(data)) == ('data', main.max_metadata_size - 11, main.max_data_size)
+
+
+def test_oversized_metadata_is_rejected_before_reading_it(tmp_path, protocol_errors):
     # Checked before authentication: the header is the first frame.
     with raises(ProtocolError, match='Frame too large'):
         run(recv_command(FakeReader(b'logline-agent-v1 %d\n' % (main.max_metadata_size + 1)), first=True))
     conf = make_conf(tmp_path)
     writer = drive(conf, b'logline-agent-v1 %d\n' % (main.max_metadata_size + 1))
     assert replies(writer) == []
+    assert protocol_errors == ['frame_too_large', 'frame_too_large']
 
 
-def test_oversized_data_is_rejected_before_reading_it():
+def test_data_in_the_handshake_is_rejected_before_reading_it():
+    with raises(ProtocolError, match='Unexpected data in the first command'):
+        run(recv_command(FakeReader(b'logline-agent-v1 2 1000\n{}'), first=True))
+
+
+def test_oversized_data_is_rejected_before_reading_it(protocol_errors):
     with raises(ProtocolError, match='Frame too large'):
         run(recv_command(FakeReader(b'data 2 %d\n{}' % (main.max_data_size + 1))))
+    assert protocol_errors == ['frame_too_large']
 
 
 @mark.parametrize('compression, compress', [
@@ -307,20 +332,37 @@ def test_oversized_data_is_rejected_before_reading_it():
     ('lzma', lzma.compress),
     ('zst', zstd.compress),
 ])
-def test_decompressed_size_is_limited(tmp_path, monkeypatch, compression, compress):
+def test_decompressed_size_is_limited(tmp_path, monkeypatch, protocol_errors, compression, compress):
     monkeypatch.setattr(main, 'max_decompressed_size', 1000)
     assert run(decompress_data({'compression': compression}, compress(b'x' * 1000))) == b'x' * 1000
     with raises(ProtocolError, match='exceed 1000 bytes'):
         run(decompress_data({'compression': compression}, compress(b'x' * 1001)))
-    # A frame of a few kB that expands to 100 MB is rejected after 1001 bytes.
+    # A frame of a few kB that expands to 100 MB is rejected without
+    # expanding it: decompressing it whole would allocate over 100 MB.
     bomb = compress(bytes(100 * 1024 * 1024))
     assert len(bomb) < 100 * 1024
-    with raises(ProtocolError, match='exceed 1000 bytes'):
-        run(decompress_data({'compression': compression}, bomb))
+    tracemalloc.start()
+    try:
+        with raises(ProtocolError, match='exceed 1000 bytes'):
+            run(decompress_data({'compression': compression}, bomb))
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 20 * 1024 * 1024
+    assert protocol_errors == ['decompressed_too_large', 'decompressed_too_large']
     conf = make_conf(tmp_path)
     writer = drive(conf, hello('app.log', b'2026'), data_frame(0, bomb, compression=compression))
     assert [r[0] for r in replies(writer)] == ['ok']
     assert not (dst_dir(tmp_path) / 'app.log').exists()
+
+
+def test_lzma_stream_needing_too_much_memory_is_rejected(protocol_errors):
+    # A legacy .lzma header that declares a 1.5 GiB dictionary.
+    stream = lzma.compress(b'hello', format=lzma.FORMAT_ALONE)
+    stream = stream[:1] + struct.pack('<I', 1536 * 1024 * 1024) + stream[5:]
+    with raises(ProtocolError, match='Failed to decompress lzma data'):
+        run(decompress_data({'compression': 'lzma'}, stream))
+    assert protocol_errors == ['bad_compressed_data']
 
 
 # --- handle_rename unit tests ---------------------------------------------

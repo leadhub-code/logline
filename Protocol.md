@@ -54,10 +54,14 @@ Size limits
 
 The server rejects a frame with a protocol error (closing the connection) if
 
-- its JSON metadata is larger than 64 KiB (this includes the handshake, which is
-  checked before the client is authenticated),
-- its data payload is larger than 16 MiB as sent, or
-- its data payload decompresses to more than 16 MiB.
+- its JSON metadata is larger than 64 KiB,
+- its data payload is larger than 16 MiB as sent,
+- its data payload decompresses to more than 16 MiB, or
+- its `lzma` payload needs more than 128 MiB of decoder memory, which is enough
+  for anything `xz -9` produces.
+
+The handshake must not carry a data payload, so before the client is
+authenticated the server reads at most 64 KiB of it.
 
 The agent reads files in chunks of at most 1 MiB, so its frames stay well below
 these limits. Other clients must split larger content into several `data`
