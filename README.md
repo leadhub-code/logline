@@ -51,14 +51,16 @@ Features
   smaller.
 - **Observable** – optional OpenTelemetry metrics and a ready-made
   [Grafana dashboard](grafana/).
-- **Simple** – pure Python (3.9+), `asyncio`, a single dependency (PyYAML) plus
-  optional OpenTelemetry packages.
+- **Simple** – pure Python and `asyncio`; the agent needs Python 3.9+ and only
+  PyYAML, the server Python 3.11+, PyYAML and, before Python 3.14,
+  `backports.zstd`. OpenTelemetry packages are optional.
 
 Quick start
 -----------
 
 The agent and the server are separate Python packages living in the `agent/`
-and `server/` directories. Install them straight from Git, for example with
+and `server/` directories (the agent needs Python 3.9+, the server Python
+3.11+). Install them straight from Git, for example with
 [uv](https://docs.astral.sh/uv/):
 
 ```bash
@@ -201,6 +203,7 @@ client_token_hashes:
   - <sha1-hex-of-the-client-token>
 
 reuse_port: false         # see "Scaling the server"
+max_connections: 10000    # default; see "Scaling the server"
 
 log:
   file: logline-server.log
@@ -398,6 +401,9 @@ make lint    # ruff only
 ```bash
 make image   # build the server container image (uses podman)
 ```
+
+Known problems that are not fixed yet, and behaviour that is intentional, are
+listed in [KNOWN_ISSUES.md](KNOWN_ISSUES.md).
 
 License
 -------
