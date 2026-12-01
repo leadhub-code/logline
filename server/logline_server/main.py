@@ -15,6 +15,7 @@ from ssl import Purpose, create_default_context
 from time import monotonic as monotime
 import zlib
 
+from . import util
 from .configuration import Configuration, ConfigurationError
 from .telemetry import (
     active_connection_dec,
@@ -30,7 +31,7 @@ from .telemetry import (
     record_write_duration,
     shutdown_metrics,
 )
-from .util import ZstdError, ZstdUnavailableError, decompress_zst
+from .util import ZstdError, decompress_zst
 
 
 logger = getLogger(__name__)
@@ -93,6 +94,8 @@ def setup_log_file(log_file_path, level=DEBUG):
 
 
 async def async_main(conf):
+    if util.zstd is None:
+        logger.warning('Zstandard decompression is not available, zst data frames will be rejected')
     metrics_provider = init_metrics(conf)
     try:
         server = await create_server(conf)
@@ -282,9 +285,7 @@ async def decompress_data(metadata, data):
         else:
             record_protocol_error('bad_compression')
             raise ProtocolError(f'Unsupported compression method: {smart_repr(compression)}')
-    except (OSError, EOFError, zlib.error, lzma.LZMAError, ZstdError) as e:
-        if isinstance(e, ZstdUnavailableError):
-            raise
+    except (gzip.BadGzipFile, EOFError, zlib.error, lzma.LZMAError, ZstdError) as e:
         record_protocol_error('bad_compressed_data')
         raise ProtocolError(f'Failed to decompress {compression} data: {e!r}') from e
     record_decompress_duration(compression, monotime() - t0)
