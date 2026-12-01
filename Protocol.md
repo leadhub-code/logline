@@ -30,7 +30,9 @@ newline).
 On any error – failed authentication, an invalid header, an offset mismatch, a
 malformed frame, and so on – the server logs it and closes the connection
 **without sending a reply**. It also closes a new connection that does not send
-its first command within 30 seconds. The only exception is a first line that
+its first command within 30 seconds, a TLS connection whose handshake takes
+longer than 15 seconds, and any connection beyond its `max_connections` limit
+(10 000 by default) right after accepting it. The only exception is a first line that
 looks like an HTTP request: the server answers it with an HTTP 404 response
 before closing. The agent normally treats a closed connection as a failure and
 reconnects; the handshake reply then tells it where to resume. (The agent also
@@ -78,7 +80,8 @@ on mismatch it closes the connection (see [Framing](#framing)).
 Size limits
 -----------
 
-The server rejects a frame with a protocol error (closing the connection) if
+The server rejects a frame by closing the connection (see [Framing](#framing))
+if
 
 - its JSON metadata is larger than 64 KiB,
 - its data payload is larger than 16 MiB as sent,
@@ -90,7 +93,8 @@ The handshake must not carry a data payload, so before the client is
 authenticated the server reads at most 64 KiB of handshake metadata.
 
 Once the command line of a frame has arrived, the rest of the frame must arrive
-within 5 minutes. A connection may stay idle between frames for any time.
+within 5 minutes. After the handshake, a connection may stay idle between frames
+for any time.
 
 The agent reads files in chunks of at most 1 MiB, so its frames stay well below
 these limits. Other clients must split larger content into several `data`
@@ -140,8 +144,8 @@ foo.log.orphan                           (markerless rotation of an ephemeral so
 
 Sources configured as **ephemeral** in the agent (see the agent's `ephemeral`
 config key) rotate frequently without lh-logrotate markers — Docker's
-`json-file` driver, which self-rotates every few minutes, is the motivating
-case. For these, a markerless rotation seals to the fixed name `foo.log.orphan`
+`json-file` driver, which rotates by itself whenever the file reaches its
+`max-size` log option, is the motivating case. For these, a markerless rotation seals to the fixed name `foo.log.orphan`
 with **no timestamp**. Because the server's rename clobbers an existing
 destination (POSIX `rename`), each rotation overwrites the previous orphan, so
 the server holds at most two files per source: the live `foo.log` and the last
