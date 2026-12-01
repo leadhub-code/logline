@@ -29,6 +29,7 @@ logline-server = "logline_server:server_main"
 [dependency-groups]
 dev = [
     "pytest",
+    "ruff>=0.17.6",
 ]
 
 [build-system]

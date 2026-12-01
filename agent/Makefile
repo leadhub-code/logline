@@ -6,6 +6,6 @@ test:
 	uv run pytest -v --tb=native $(pytest_args) tests
 
 lint:
-	uvx ruff check .
+	uv run ruff check .
 
 .PHONY: check test lint

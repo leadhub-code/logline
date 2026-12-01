@@ -31,7 +31,7 @@ jobs:
     - name: Lint with ruff
       run: |
         cd e2e_tests
-        uvx ruff check .
+        uv run --frozen ruff check .
     - name: Test with pytest
       run: |
         cd e2e_tests
