@@ -41,6 +41,14 @@ CHUNK_SIZE = 2 ** 20
 # availability problems, as opposed to a bug or a deliberate refusal.
 ADOPT_RETRYABLE_ERRORS = (OSError, asyncio.TimeoutError, IncompleteReadError, ClientError)
 
+# How many times an adoption attempt that failed with one of them is retried.
+# An unreachable server is waited for inside the reconnect loop, so these
+# failures come from a server that answered: a dropped connection or a restart
+# passes quickly, while a permanent rejection (the server only ever closes the
+# connection) must not block the path's live file forever. With the reconnect
+# backoff this is about 4 minutes.
+ADOPT_MAX_RETRIES = 10
+
 # How much of a server copy adoption compares with the local file before it
 # renames or appends to that copy. The handshake prefix (50 bytes) is not
 # enough: two inodes of one log often start with the same banner line. The
@@ -611,7 +619,11 @@ class PathCoordinator:
                     logger.warning('Cannot open %s to adopt it: %r', waiting, e)
                 continue
             seg = self._make_segment(f, fstat(f.fileno()).st_ino, target=self.basename, role_live=False)
-            adopted = await self._adopt_with_retries(seg, iso_dt, waiting)
+            try:
+                adopted = await self._adopt_with_retries(seg, iso_dt, waiting)
+            except asyncio.CancelledError:
+                seg._close()
+                raise
             if adopted:
                 seg.start()
                 self.closing.add(seg)
@@ -624,34 +636,42 @@ class PathCoordinator:
         connection, a server restart or a connection over its limit), which
         would otherwise lose the rotation for good: its marker is consumed, and
         the next live segment would seal the old copy aside as an orphan.
-        Give up only on a deleted file, like any segment (``_note_failure``).
+        Give up on a deleted file, like any segment (``_note_failure``), and
+        after ``ADOPT_MAX_RETRIES`` failed attempts.
         '''
         backoff = RECONNECT_BACKOFF_MIN_SECONDS
-        while True:
+        for attempt in range(ADOPT_MAX_RETRIES + 1):
             try:
                 # Once lh-logrotate has compressed it, the archive is (or soon
                 # will be) searchable, so only finish a copy the server already
                 # holds: its finalized name lets live_cleanup remove it. Sending a
                 # new copy could land after live_cleanup ran and stay as a
                 # duplicate forever. Checked when the decision is made.
-                return await seg.adopt(
+                adopted = await seg.adopt(
                     self.basename, iso_dt, only_if_shipped=lambda: self.markers.sha13_for(iso_dt) is not None)
-            except asyncio.CancelledError:
-                seg._close()
-                raise
+                seg._failing_since = None  # the server answered every handshake
+                return adopted
             except _EndSegment:
                 return False  # given up on a deleted file; already logged
             except ADOPT_RETRYABLE_ERRORS as e:
-                try:
-                    seg._note_failure()
-                except _EndSegment:
-                    return False
-                logger.warning('Adopting %s failed: %r; retrying in %.1fs', waiting, e, backoff)
-                await asyncio.sleep(backoff)
-                backoff = min(backoff * 2, RECONNECT_BACKOFF_MAX_SECONDS)
+                error = e
+            except asyncio.CancelledError:
+                raise
             except Exception as e:
                 logger.exception('Adopting %s failed: %r', waiting, e)
                 return False
+            try:
+                seg._note_failure()
+            except _EndSegment:
+                return False
+            if attempt == ADOPT_MAX_RETRIES:
+                break
+            logger.warning('Adopting %s failed: %r; retrying in %.1fs', waiting, error, backoff)
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, RECONNECT_BACKOFF_MAX_SECONDS)
+        logger.error('Adopting %s failed %d times, last with %r; giving up on it',
+                     waiting, ADOPT_MAX_RETRIES + 1, error)
+        return False
 
     async def _on_new_inode(self, inode):
         f = self.file_path.open('rb')

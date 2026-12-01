@@ -353,11 +353,11 @@
               },
               {
                 "color": "yellow",
-                "value": 1048576
+                "value": 60
               },
               {
                 "color": "red",
-                "value": 67108864
+                "value": 900
               }
             ]
           }

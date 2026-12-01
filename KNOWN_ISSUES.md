@@ -63,7 +63,9 @@ Known issues
 - **Adopting rotated files at agent start blocks the path until it is done.**
   With the server unreachable, the live file of that path is not shipped and new
   rotations are not noticed until the server is back (or the agent gives up on
-  the rotated file once it is deleted). The adopting segment reports no shipping
+  the rotated file once it is deleted). A server that answers but keeps failing
+  the adoption is retried for about 4 minutes; then the agent gives the
+  adoption up, and the old copy may end up as an orphan. The adopting segment reports no shipping
   lag or delay meanwhile. Adoption runs only at start: rotated files left
   behind later, e.g. when a sealing segment ends on an error, are not adopted
   until the agent restarts.

@@ -966,3 +966,45 @@ def test_existing_file_is_not_given_up_on(tmp_path, monkeypatch):
 
     run(tmp_path, scenario)
 
+
+
+def test_adoption_gives_up_after_repeated_failures(tmp_path, monkeypatch):
+    # A server that answers the first handshakes but always rejects the one
+    # that verifies the whole copy must not block the path forever: adoption
+    # gives up after ADOPT_MAX_RETRIES and the live file is shipped.
+    monkeypatch.setattr(coordinator_module, 'RECONNECT_BACKOFF_MIN_SECONDS', 0.01)
+    monkeypatch.setattr(coordinator_module, 'RECONNECT_BACKOFF_MAX_SECONDS', 0.01)
+    monkeypatch.setattr(coordinator_module, 'ADOPT_MAX_RETRIES', 3)
+
+    async def scenario(src, dst, conf):
+        foo = src / 'foo.log'
+        foo.write_bytes(LINE_ONE)
+        d = dst_dir_for(dst, src)
+        coord, task = start_coordinator(conf, foo)
+        try:
+            await wait_until(lambda: (d / 'foo.log').read_bytes() == LINE_ONE)
+        finally:
+            await cancel(task)
+
+        old = rotate_like_lh_logrotate(src)
+        with old.open('ab') as f:
+            f.write(TRAILING)
+        foo.write_bytes(LINE_TWO)
+        verifications = [0]
+
+        async def rejecting_factory(**kwargs):
+            prefix = kwargs['log_prefix']
+            if not isinstance(prefix, bytes):  # the digest of the verification handshake
+                verifications[0] += 1
+                raise ConnectionResetError('server closed the connection')
+            return await connect_to_server(conf=conf, **kwargs)
+
+        coord = PathCoordinator(conf, foo.resolve(), rejecting_factory)
+        task = asyncio.create_task(coord.run())
+        try:
+            await wait_until(lambda: (d / 'foo.log').read_bytes() == LINE_TWO)
+            assert verifications[0] == 4
+        finally:
+            await cancel(task)
+
+    run(tmp_path, scenario)
