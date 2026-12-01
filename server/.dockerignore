@@ -6,3 +6,6 @@ venv
 tests
 **/__pycache__
 **/*.pyc
+conf/
+**/*.log
+**/*.local.yaml
