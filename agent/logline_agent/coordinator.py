@@ -37,7 +37,8 @@ CHUNK_SIZE = 2 ** 20
 
 # How much of a server copy adoption compares with the local file before it
 # renames or appends to that copy. The handshake prefix (50 bytes) is not
-# enough: two inodes of one log often start with the same banner line.
+# enough: two inodes of one log often start with the same banner line. The
+# server rejects a larger prefix (max_prefix_length in logline_server.main).
 ADOPT_VERIFY_MAX_BYTES = 16 * 2 ** 20
 
 # A failed reconnect must never permanently orphan a file: retry with a

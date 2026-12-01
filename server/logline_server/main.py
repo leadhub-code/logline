@@ -74,6 +74,12 @@ frame_read_timeout = 300
 # socket without being counted. asyncio's default is 60 s.
 ssl_handshake_timeout = 15
 
+# Largest `prefix.length` accepted in a handshake. The server reads and hashes
+# that much of the target, so it must be bounded. It equals the agent's
+# ADOPT_VERIFY_MAX_BYTES (agent/logline_agent/coordinator.py), the largest
+# prefix the agent sends.
+max_prefix_length = 16 * 1024 * 1024
+
 # Largest number of digits accepted for a size in a command line, to reject
 # absurd values before converting them to int.
 max_size_digits = 12
@@ -261,6 +267,9 @@ async def handle_client(conf, reader, writer):
         prefix_length = prefix.get('length')
         if not isinstance(prefix_length, int) or isinstance(prefix_length, bool) or prefix_length < 0:
             raise ProtocolError(f'Invalid prefix length: {smart_repr(prefix_length)}')
+        if prefix_length > max_prefix_length:
+            record_protocol_error('frame_too_large')
+            raise ProtocolError(f'Prefix length {prefix_length} exceeds the maximum of {max_prefix_length}')
         prefix_sha1 = prefix.get('sha1')
         if not isinstance(prefix_sha1, str):
             raise ProtocolError(f'Invalid prefix sha1: {smart_repr(prefix_sha1)}')
@@ -333,9 +342,9 @@ async def serve_client(conf, reader, writer, dst_dir, target, prefix_length):
         # Report the current length and prefix hash; never rotate. The agent
         # decides what to do from this (resume, or seal a stale file first).
         if f is not None:
-            f.seek(0)
-            f_prefix = f.read(prefix_length)
-            prefix_sha1 = sha1_b64(f_prefix) if f_prefix else None
+            # Up to max_prefix_length (16 MiB) to read and hash: do it in a
+            # thread so that it does not block the other connections.
+            prefix_sha1 = await to_thread(hash_prefix, f, prefix_length)
             f.seek(0, SEEK_END)
             length = f.tell()
         else:
@@ -668,6 +677,23 @@ async def send_reply(writer, status, payload):
         writer.write(payload_bytes)
         logger.debug('Sent reply %s %r', status, payload)
     await writer.drain()
+
+
+def hash_prefix(f, length):
+    '''
+    Return the base64 SHA-1 of the first ``length`` bytes of ``f`` (fewer if the
+    file is shorter), or None if that is empty. Reads in chunks to bound memory.
+    '''
+    f.seek(0)
+    h = sha1()
+    hashed = 0
+    while hashed < length:
+        chunk = f.read(min(1024 * 1024, length - hashed))
+        if not chunk:
+            break
+        h.update(chunk)
+        hashed += len(chunk)
+    return b64encode(h.digest()).decode('ascii') if hashed else None
 
 
 def sha1_b64(data):

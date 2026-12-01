@@ -439,3 +439,28 @@ def test_handle_rename_idempotent_when_already_done(tmp_path):
                            {'from': 'live', 'to': 'sealed'})
     assert result == tmp_path / 'live'
     assert (tmp_path / 'sealed').read_bytes() == b'x'
+
+
+def hello_with_prefix_length(target, length):
+    header = json.loads(hello(target, b'').split(b'\n', 1)[1])
+    header['prefix'] = {'length': length, 'sha1': 'x'}
+    return frame('logline-agent-v1', header)
+
+
+def test_prefix_length_over_the_limit_is_rejected(tmp_path, protocol_errors):
+    conf = make_conf(tmp_path)
+    writer = drive(conf, hello_with_prefix_length('app.log', main.max_prefix_length + 1))
+    assert replies(writer) == []
+    assert protocol_errors == ['frame_too_large']
+
+
+def test_prefix_at_the_limit_is_hashed_in_chunks(tmp_path, monkeypatch):
+    monkeypatch.setattr(main, 'max_prefix_length', 3 * 1024 * 1024)
+    content = bytes(range(256)) * (4 * 4096)  # 4 MiB, longer than the prefix
+    d = dst_dir(tmp_path)
+    d.mkdir(parents=True)
+    (d / 'app.log').write_bytes(content)
+    conf = make_conf(tmp_path)
+    writer = drive(conf, hello_with_prefix_length('app.log', main.max_prefix_length))
+    [(status, payload)] = replies(writer)
+    assert payload == {'length': len(content), 'prefix_sha1': sha1_b64(content[:main.max_prefix_length])}

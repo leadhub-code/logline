@@ -84,6 +84,7 @@ The server rejects a frame by closing the connection (see [Framing](#framing))
 if
 
 - its JSON metadata is larger than 64 KiB,
+- it is a handshake whose `prefix.length` is larger than 16 MiB,
 - its data payload is larger than 16 MiB as sent,
 - its data payload decompresses to more than 16 MiB, or
 - its `lzma` payload needs more than 128 MiB of decoder memory, which is enough
