@@ -54,6 +54,7 @@ dependencies = [
 [package.dev-dependencies]
 dev = [
     { name = "pytest" },
+    { name = "pytest-twinport" },
     { name = "ruff" },
 ]
 
@@ -66,6 +67,7 @@ requires-dist = [
 [package.metadata.requires-dev]
 dev = [
     { name = "pytest" },
+    { name = "pytest-twinport", specifier = ">=0.2.0" },
     { name = "ruff", specifier = ">=0.17.6" },
 ]
 
@@ -132,6 +134,18 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/79/42/bb4641652e58dedeac2ec51abc1f8cae4fee4ec63899a0999016229a0f2a/pytest-9.2.0.tar.gz", hash = "sha256:97c4f3b1f3c7414aa36465e09b8220f1d03627993bd51b1282e193753c80557b", size = 1797555, upload-time = "2026-10-27T21:30:20.728Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/51/39/1f5d8c8877a0fa327db959c19341d4be61660de1ab6b7391f9eb805bcd67/pytest-9.2.0-py3-none-any.whl", hash = "sha256:07acdcf88ec174f907dc01af70bf52d49b014bbab03faeeade31c96b18c2e588", size = 411776, upload-time = "2026-10-27T21:30:19.131Z" },
+]
+
+[[package]]
+name = "pytest-twinport"
+version = "0.2.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "pytest" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/a8/e4/a1e5b874b95c1d69791c4c97fe50d83dc06e23a2a09034c388dea55eaa8d/pytest_twinport-0.2.0.tar.gz", hash = "sha256:22faaadca49b876250f551255bab8a5d1301038ef69c3b8f1533cdc883878b49", size = 22060, upload-time = "2026-11-09T14:31:11.07Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/fc/8b/de88ab078d1c537157809a5b611a2bca11bb351c42c097e6c8d9c6ca800e/pytest_twinport-0.2.0-py3-none-any.whl", hash = "sha256:553e8c8958c48c11c0fa6451dc85a0cee78fdf175904e831123951bbd9a741d8", size = 13927, upload-time = "2026-11-09T14:31:09.359Z" },
 ]
 
 [[package]]
