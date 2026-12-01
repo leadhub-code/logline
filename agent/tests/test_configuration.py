@@ -59,3 +59,18 @@ def test_tls_section_with_all_keys_commented_out(temp_dir):
     # YAML loads a section whose keys are all commented out as None.
     conf = load_conf(temp_dir, BASE_CONF + 'tls:\n  # enabled: true\n')
     assert not conf.use_tls
+
+
+def test_abandon_deleted_files_after_seconds_defaults_to_six_hours(temp_dir):
+    assert load_conf(temp_dir, BASE_CONF).abandon_deleted_files_after_seconds == 6 * 3600
+
+
+def test_abandon_deleted_files_after_seconds_can_be_set(temp_dir):
+    conf = load_conf(temp_dir, BASE_CONF + 'abandon_deleted_files_after_seconds: 600\n')
+    assert conf.abandon_deleted_files_after_seconds == 600
+
+
+@pytest.mark.parametrize('value', ['0', '-5', 'soon', 'true'])
+def test_abandon_deleted_files_after_seconds_rejects_invalid_values(temp_dir, value):
+    with pytest.raises(ConfigurationError, match='abandon_deleted_files_after_seconds'):
+        load_conf(temp_dir, BASE_CONF + f'abandon_deleted_files_after_seconds: {value}\n')

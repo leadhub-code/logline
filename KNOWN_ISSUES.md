@@ -86,10 +86,16 @@ Deliberate decisions
 - **The agent retries a failed rename until it succeeds**, waiting 1 s at
   first and up to 30 s between later attempts. A rename the server keeps
   failing, e.g. because it cannot write to the destination directory, is
-  therefore retried forever, and after a seal rename the new live segment waits
-  for it as well. This is intentional: the data stays on the agent's disk,
-  while giving up would leave the old segment under the live name and break the
-  names of the rotated segments.
+  therefore retried for as long as the file exists, and after a seal rename the
+  new live segment waits for it as well. This is intentional: the data stays on
+  the agent's disk, while giving up would leave the old segment under the live
+  name and break the names of the rotated segments.
+- **The agent gives up on a deleted file that it cannot ship** for
+  `abandon_deleted_files_after_seconds` (6 hours by default), e.g. a rotated log
+  that the rotation tool removed during a long server outage. Holding the file
+  open would keep its disk space in use; giving up loses the part of the file
+  the server does not have yet, which exists nowhere else any more. It is logged
+  as an error and counted in the `logline.agent.segments_abandoned` metric.
 
 ### Server limits
 

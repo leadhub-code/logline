@@ -191,6 +191,11 @@ log:
   file: logline-agent.log
   level: info             # info (default) or debug
 
+# Give up on a deleted file (e.g. a rotated log the rotation tool removed) that
+# could not be shipped for this long, so that a long server outage does not keep
+# its disk space in use. Default: 6 hours.
+abandon_deleted_files_after_seconds: 21600
+
 metrics:
   enabled: true
   endpoint: http://localhost:4317
