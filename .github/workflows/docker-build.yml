@@ -1,3 +1,6 @@
+# This workflow builds the server container image and checks that it starts
+# and that the optional OpenTelemetry dependencies are installed in it.
+
 name: Docker build
 
 on:
@@ -8,13 +11,24 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
 
   build_server:
-
+    name: Server image
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
     - name: Build the Docker image for Logline Server
-      run: docker build server --tag logline-server:$(date +%s)
+      run: docker build server --tag logline-server:ci
+    - name: Check that the server starts
+      run: docker run --rm logline-server:ci --help
+    - name: Check that the OpenTelemetry exporter is installed
+      run: docker run --rm --entrypoint python logline-server:ci -c 'import opentelemetry.sdk, opentelemetry.exporter.otlp.proto.grpc'
