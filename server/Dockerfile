@@ -1,6 +1,10 @@
+# The uv image is a named stage, not a `COPY --from=<image>` reference, so that
+# Dependabot, which only reads FROM lines, keeps it up to date.
+FROM ghcr.io/astral-sh/uv:0.13.10 AS uv
+
 FROM python:3.14-slim
 
-COPY --from=ghcr.io/astral-sh/uv:0.13.10 /uv /uvx /bin/
+COPY --from=uv /uv /uvx /bin/
 
 WORKDIR /src
 

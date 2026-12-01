@@ -1,7 +1,7 @@
 # Dependabot keeps the SHA-pinned GitHub Actions, the uv lockfiles and the
-# server's base images up to date. Updates are grouped per ecosystem to keep
-# the number of pull requests low, and new releases wait a week before they
-# are proposed.
+# server's images (Python and uv) up to date, except for new Python minor
+# versions. Updates are grouped per ecosystem to keep the number of pull
+# requests low, and new releases wait a week before they are proposed.
 
 version: 2
 
@@ -41,3 +41,11 @@ updates:
       default-days: 7
     commit-message:
       prefix: build
+    groups:
+      docker:
+        patterns: ["*"]
+    ignore:
+      # Moving the server image to a new Python minor version is a deliberate
+      # change, not a routine update.
+      - dependency-name: python
+        update-types: ["version-update:semver-minor"]
