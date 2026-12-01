@@ -29,10 +29,11 @@ logline-agent = "logline_agent:agent_main"
 [dependency-groups]
 dev = [
     "pytest",
+    "ruff>=0.17.6",
 ]
 
 [build-system]
-requires = ["uv_build>=0.11,<0.12"]
+requires = ["uv_build>=0.13,<0.14"]
 build-backend = "uv_build"
 
 [tool.uv.build-backend]

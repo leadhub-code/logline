@@ -1,4 +1,11 @@
 .git
 venv
+.venv
+.pytest_cache
+.ruff_cache
+tests
 **/__pycache__
 **/*.pyc
+conf/
+**/*.log
+**/*.local.yaml

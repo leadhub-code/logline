@@ -24,11 +24,11 @@ from glob import glob
 from logging import getLogger
 from os import fstat
 from pathlib import Path
-from time import monotonic as monotime
+from time import monotonic
 
 from .client import sha1_b64
 from .marker_watcher import MarkerWatcher
-from .telemetry import record_bytes_read, record_rotation, register_lag_source, unregister_lag_source
+from .telemetry import record_bytes_read, record_rotation, record_segment_abandoned, register_lag_source, unregister_lag_source
 
 
 logger = getLogger(__name__)
@@ -54,7 +54,8 @@ def utc_iso_dt():
 
 class _EndSegment(Exception):
     '''
-    Raised to end an ephemeral orphan segment without a reconnect-resume.
+    Raised to end a segment without a reconnect-resume: an ephemeral orphan
+    segment (below), or a deleted file given up on (see ``_note_failure``).
 
     An ephemeral source seals markerless rotations under the fixed name
     ``<basename>.orphan`` (no timestamp), so successive rotations clobber the same
@@ -89,6 +90,7 @@ class Segment:
         self.ephemeral = ephemeral
 
         self.conn = None
+        self._failing_since = None       # monotonic time of the first failure in a row
         self._handshake_prefix = b''    # prefix sent in the latest handshake
         self._pending_seal = None        # (seal_name, is_orphan, iso_dt) once requested
         self._sealed = asyncio.Event()   # set after the seal rename is acked
@@ -96,7 +98,7 @@ class Segment:
         self._adopted = False            # resumed by adopt(): start in the closing phase
         self.task = None
         self._acked = 0                  # bytes of this inode the server has confirmed
-        self._caught_up_at = monotime()  # when everything readable was last shipped
+        self._caught_up_at = monotonic()  # when everything readable was last shipped
 
     # -- coordinator-facing API --------------------------------------------
 
@@ -129,7 +131,8 @@ class Segment:
         except asyncio.CancelledError:
             raise
         except _EndSegment:
-            # Expected end-of-life for an ephemeral orphan segment; already logged.
+            # An ephemeral orphan segment at end of life, or a deleted file given
+            # up on; already logged.
             pass
         except Exception as e:
             logger.exception('Segment %s (target %s) failed: %r', self.file_path, self.target, e)
@@ -252,11 +255,11 @@ class Segment:
 
     async def _drain_until_idle(self):
         '''Orphan completion: drain until no growth for ``seal_idle_seconds``.'''
-        last_active = monotime()
+        last_active = monotonic()
         while True:
             if await self._drain_available():
-                last_active = monotime()
-            elif monotime() - last_active > self.conf.seal_idle_seconds:
+                last_active = monotonic()
+            elif monotonic() - last_active > self.conf.seal_idle_seconds:
                 return
             await asyncio.sleep(self.conf.tail_read_interval_seconds)
 
@@ -349,6 +352,7 @@ class Segment:
                 # Keep retrying instead of letting the failure propagate and
                 # end the segment task: a paused file resumes once the server
                 # is back, an orphaned one stays frozen until the next rotation.
+                self._note_failure()
                 logger.warning('Reconnect for %s (target %s) failed: %r; retrying in %.1fs',
                                self.file_path, self.target, e, backoff)
                 await asyncio.sleep(backoff)
@@ -361,7 +365,10 @@ class Segment:
             pos = self.file_stream.tell()
             chunk = self.file_stream.read(CHUNK_SIZE)
             if not chunk:
-                self._caught_up_at = monotime()
+                self._caught_up_at = monotonic()
+                # The server has everything readable. After a failure we only
+                # get here through a successful reconnect, so shipping works.
+                self._failing_since = None
                 return sent_any
             try:
                 await self.conn.send_data(pos, chunk)
@@ -371,11 +378,13 @@ class Segment:
                                    'ending segment without resume (its data is end-of-life)',
                                    self.file_path, self.target, e)
                     raise _EndSegment() from e
+                self._note_failure()
                 logger.warning('send_data on %s (target %s) failed: %r; reconnecting',
                                self.file_path, self.target, e)
                 await self._reconnect()
                 self._resume_at(self.conn.header_reply['length'])
                 return sent_any
+            self._failing_since = None
             # Count only after a successful send: a failed send seeks back and
             # re-reads these bytes, so counting post-send avoids double-counting.
             record_bytes_read(len(chunk))
@@ -387,6 +396,7 @@ class Segment:
         while True:
             try:
                 await self.conn.send_rename(src, dst)
+                self._failing_since = None
                 return
             except Exception as e:
                 if fail_closed:
@@ -399,12 +409,14 @@ class Segment:
                                    '(fixed orphan name is unsafe to resume onto)',
                                    src, dst, self.file_path, e)
                     raise _EndSegment() from e
+                self._note_failure()
                 logger.warning('rename %s -> %s on %s failed: %r; reconnecting',
                                src, dst, self.file_path, e)
                 # The failure does not tell whether the server applied the rename.
                 # Ask it: reconnect targeting the destination; if that holds our
                 # data, the rename is done.
                 if await self._reconnect_to(dst) and self._remote_is_ours():
+                    self._failing_since = None
                     return
                 # Not applied. Reconnect targeting the source and retry the rename
                 # on that connection (the server's rename is idempotent).
@@ -418,6 +430,7 @@ class Segment:
                             'holds a different file'.format(src, dst))
                     logger.info('rename %s -> %s on %s: nothing to rename on the server',
                                 src, dst, self.file_path)
+                    self._failing_since = None
                     return
                 # Retry the first failure right away (the server just answered two
                 # handshakes); back off after that, so a rename the server keeps
@@ -442,6 +455,29 @@ class Segment:
         reply = self.conn.header_reply
         # The server hashed at most `length` bytes of the prefix sent in the handshake.
         return reply.get('prefix_sha1') == sha1_b64(self._handshake_prefix[:reply['length']])
+
+    def _note_failure(self):
+        '''
+        Record a failure to ship, and give up on the file (raise _EndSegment)
+        once it is deleted and shipping has kept failing for
+        ``abandon_deleted_files_after_seconds`` since the first failure in a
+        row (the clock resets whenever the server is known to work again). Holding a deleted file open
+        keeps its disk space in use, so a long server outage must not pin
+        rotated logs forever. A file that still exists is never given up on.
+        '''
+        now = monotonic()
+        if self._failing_since is None:
+            self._failing_since = now
+            return
+        if now - self._failing_since < self.conf.abandon_deleted_files_after_seconds:
+            return
+        if fstat(self.file_stream.fileno()).st_nlink > 0:
+            return
+        logger.error(
+            'Giving up on %s (target %s): the file was deleted and shipping has kept failing for %d s; '
+            'the part the server does not have yet is lost', self.file_path, self.target, now - self._failing_since)
+        record_segment_abandoned()
+        raise _EndSegment()
 
     def _read_prefix(self):
         self.file_stream.seek(0)
@@ -468,7 +504,7 @@ class Segment:
         if self.is_own_log or not self._shipping_lag():
             # The agent's own log is shipped only once a minute on purpose.
             return 0
-        return monotime() - self._caught_up_at
+        return monotonic() - self._caught_up_at
 
     def _close(self):
         unregister_lag_source(id(self))

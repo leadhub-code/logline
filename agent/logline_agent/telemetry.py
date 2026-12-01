@@ -30,6 +30,7 @@ _send_duration = None
 _frames = None
 _connects = None
 _rotations = None
+_abandoned = None
 
 # Sources for the observable gauges. ``_files_watched_source`` is a callable
 # returning the live tail count; ``_lag_sources`` maps a token to a callable
@@ -48,7 +49,7 @@ def init_metrics(conf):
     can flush and shut it down), or ``None`` when metrics are off or the SDK is
     not installed.
     '''
-    global _enabled, _bytes_read, _bytes_sent, _send_duration, _frames, _connects, _rotations
+    global _enabled, _bytes_read, _bytes_sent, _send_duration, _frames, _connects, _rotations, _abandoned
     if not conf.metrics_enabled:
         return None
     import uuid
@@ -90,6 +91,9 @@ def init_metrics(conf):
         'logline.agent.connects', unit='1', description='Server connection attempts by outcome')
     _rotations = meter.create_counter(
         'logline.agent.rotations', unit='1', description='Detected log file rotations')
+    _abandoned = meter.create_counter(
+        'logline.agent.segments_abandoned', unit='1',
+        description='Deleted files given up on because they could not be shipped in time')
     meter.create_observable_gauge(
         'logline.agent.files_watched', callbacks=[_observe_files_watched],
         description='Files currently being tailed')
@@ -189,3 +193,8 @@ def record_connect(result):
 def record_rotation():
     if _rotations is not None:
         _rotations.add(1)
+
+
+def record_segment_abandoned():
+    if _abandoned is not None:
+        _abandoned.add(1)

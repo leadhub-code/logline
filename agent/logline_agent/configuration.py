@@ -1,4 +1,5 @@
 from logging import DEBUG, INFO, getLogger
+from math import isfinite
 import os
 from pathlib import Path
 import re
@@ -124,6 +125,14 @@ class Configuration:
         # lingering fd, never data).
         self.seal_idle_seconds = self.rotated_files_inactivity_threshold_seconds
 
+        # How long the agent keeps trying to ship a file that was deleted (e.g. a
+        # rotated log removed by the rotation tool) before it gives up and closes
+        # it. While the agent holds the file open, its disk space is not freed, so
+        # a long server outage could fill the agent's disk. Giving up loses the
+        # rest of that file, which exists nowhere else any more.
+        self.abandon_deleted_files_after_seconds = parse_positive_number(
+            cfg.get('abandon_deleted_files_after_seconds', 2 * 3600), 'abandon_deleted_files_after_seconds')
+
         metrics_cfg = cfg.get('metrics') or {}
         self.metrics_enabled = bool(metrics_cfg.get('enabled'))
         if os.environ.get('OTEL_SDK_DISABLED', '').strip().lower() == 'true':
@@ -158,3 +167,9 @@ def parse_address(s):
         port, = m.groups()
         return '', int(port)
     raise Exception('Unknown address format: {}'.format(s))
+
+
+def parse_positive_number(value, name):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(value) or value <= 0:
+        raise ConfigurationError(f'{name} must be a positive number, got {value!r}')
+    return value

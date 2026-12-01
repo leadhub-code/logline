@@ -334,7 +334,7 @@
       },
       "gridPos": {
         "h": 7,
-        "w": 12,
+        "w": 9,
         "x": 0,
         "y": 7
       },
@@ -387,6 +387,69 @@
           },
           "expr": "histogram_quantile(0.99, sum by (le) (rate(logline_agent_send_duration_seconds_bucket{host_name=~\"$host\"}[$__rate_interval])))",
           "legendFormat": "p99"
+        }
+      ]
+    },
+    {
+      "type": "stat",
+      "id": 21,
+      "title": "Abandoned files",
+      "description": "Deleted files the agents gave up on because shipping them kept failing for abandon_deleted_files_after_seconds (e.g. during a long server outage), over the selected time range. Each one means lost log data; the agent log has the details.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 3,
+        "x": 9,
+        "y": 7
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0,
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 1
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background",
+        "graphMode": "none",
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "sum(increase(logline_agent_segments_abandoned_total{host_name=~\"$host\"}[$__range])) or vector(0)",
+          "instant": true,
+          "legendFormat": "abandoned"
         }
       ]
     },
@@ -568,7 +631,7 @@
       "type": "timeseries",
       "id": 10,
       "title": "Connection accept rate",
-      "description": "Accepted client connections by namespace and outcome.",
+      "description": "Accepted client connections by namespace and outcome. rejected means the instance already had max_connections open.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -799,7 +862,7 @@
       "type": "timeseries",
       "id": 14,
       "title": "Protocol errors by type",
-      "description": "Protocol violations. offset_mismatch is an integrity alarm; bad_compression and http_request point at misconfigured or misbehaving clients.",
+      "description": "Protocol violations. offset_mismatch is an integrity alarm; bad_compression, bad_compressed_data, bad_frame, frame_too_large, frame_timeout, decompressed_too_large and http_request point at misconfigured or misbehaving clients.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
