@@ -35,8 +35,19 @@ Known issues
   logrotate's `copytruncate`. The agent detects a rotation only by a new inode
   at the path, so after a truncation it keeps reading at its old offset: it
   ships nothing until the file grows past it again, and the content before that
-  offset is lost. Docker's `json-file` driver
-  is not affected: it always creates a new file.
+  offset is lost. Docker's `json-file` driver is not affected: it always
+  creates a new file. (When a segment starts, a server copy longer than the
+  local file is recognized as a different file and sealed aside, so a
+  truncation that happened while the agent was not running is handled.)
+- **Resuming a segment compares only the first 50 bytes** (`prefix_length_bytes`
+  in `agent/logline_agent/configuration.py`). When the server already holds a
+  file under the live name, two different files that start with the same bytes
+  look like the same file, so the agent appends to the old one instead of
+  sealing it aside. This is most likely for repetitive sources whose segments
+  start alike (e.g. health-check lines in Docker logs). A server copy shorter
+  than 50 bytes is compared only over its length, so a short old segment whose
+  bytes equal the start of the new file is taken as our copy; no bytes are
+  lost, but the old segment is not kept separately.
 - **A rotation marker left over from an earlier rotation can be used for the
   next one**, e.g. one created while the agent was not running, because the
   agent takes any unconsumed `.lh-logrotate-waiting` name in the directory.
