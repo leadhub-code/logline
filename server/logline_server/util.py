@@ -21,7 +21,8 @@ class _NoZstdError (Exception):
     '''Never raised; stands in for zstd.ZstdError when zstd is not available.'''
 
 
-ZstdError = zstd.ZstdError if zstd is not None else _NoZstdError
+ZSTD_AVAILABLE = zstd is not None
+ZstdError = zstd.ZstdError if ZSTD_AVAILABLE else _NoZstdError
 
 
 async def decompress_zst(compressed_data):

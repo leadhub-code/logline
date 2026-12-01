@@ -15,7 +15,6 @@ from ssl import Purpose, create_default_context
 from time import monotonic as monotime
 import zlib
 
-from . import util
 from .configuration import Configuration, ConfigurationError
 from .telemetry import (
     active_connection_dec,
@@ -31,7 +30,7 @@ from .telemetry import (
     record_write_duration,
     shutdown_metrics,
 )
-from .util import ZstdError, decompress_zst
+from .util import ZSTD_AVAILABLE, ZstdError, decompress_zst
 
 
 logger = getLogger(__name__)
@@ -94,7 +93,7 @@ def setup_log_file(log_file_path, level=DEBUG):
 
 
 async def async_main(conf):
-    if util.zstd is None:
+    if not ZSTD_AVAILABLE:
         logger.warning('Zstandard decompression is not available, zst data frames will be rejected')
     metrics_provider = init_metrics(conf)
     try:
