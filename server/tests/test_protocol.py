@@ -286,7 +286,7 @@ def test_startup_warns_without_zstd_support(monkeypatch, caplog):
     monkeypatch.setattr(main, 'init_metrics', lambda conf: None)
     monkeypatch.setattr(main, 'create_server', fail_create_server)
     with raises(RuntimeError, match='stop after the startup checks'):
-        run(main.async_main(SimpleNamespace()))
+        run(main.async_main(SimpleNamespace(max_connections=10)))
     assert 'Zstandard decompression is not available' in caplog.text
 
 

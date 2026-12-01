@@ -1,5 +1,5 @@
 from argparse import ArgumentParser
-from asyncio import TimeoutError, run, start_server, to_thread, wait_for
+from asyncio import run, start_server, to_thread, wait_for
 from base64 import b64encode
 from functools import partial
 import gzip
@@ -33,6 +33,11 @@ from .telemetry import (
 from .util import ZSTD_AVAILABLE, ZstdError, lzma_read_limited, open_gzip, open_zst, read_limited
 
 
+try:
+    import resource
+except ImportError:  # not on Unix
+    resource = None
+
 logger = getLogger(__name__)
 
 # How long to wait for a freshly connected client to send its initial command
@@ -50,6 +55,20 @@ max_metadata_size = 64 * 1024
 max_data_size = 16 * 1024 * 1024
 max_decompressed_size = 16 * 1024 * 1024
 
+# Once the command line of a frame has arrived, the rest of the frame must arrive
+# within this time, so that a stalled client cannot hold a partly read frame in
+# memory forever. Idle time between frames is not limited.
+frame_read_timeout = 300
+
+# Time limit for the TLS handshake. Connections are counted against
+# max_connections only after it, so it bounds how long a client can hold a
+# socket without being counted. asyncio's default is 60 s.
+ssl_handshake_timeout = 15
+
+# Largest number of digits accepted for a size in a command line, to reject
+# absurd values before converting them to int.
+max_size_digits = 12
+
 
 def server_main():
     p = ArgumentParser()
@@ -65,6 +84,8 @@ def server_main():
     p.add_argument('--tls-key', help='path to the file with key in PEM format')
     p.add_argument('--tls-key-password-file', help='path to the file with key password in plaintext')
     p.add_argument('--client-token-hash', action='append')
+    p.add_argument('--max-connections', type=int,
+        help=f'maximum number of concurrent client connections (default: {Configuration.default_max_connections})')
     args = p.parse_args()
     setup_logging(verbose=args.verbose)
     conf = Configuration(args=args)
@@ -103,6 +124,7 @@ def setup_log_file(log_file_path, level=DEBUG):
 async def async_main(conf):
     if not ZSTD_AVAILABLE:
         logger.warning('Zstandard decompression is not available, zst data frames will be rejected')
+    ensure_open_files_limit(conf.max_connections)
     metrics_provider = init_metrics(conf)
     try:
         server = await create_server(conf)
@@ -128,18 +150,80 @@ async def create_server(conf):
             from socket import SO_REUSEPORT  # noqa: F401
         except ImportError:
             raise ConfigurationError('--reuse-port was requested but SO_REUSEPORT is not supported on this platform') from None
+    limiter = ConnectionLimiter(conf.max_connections)
     return await start_server(
-        partial(handle_client, conf),
+        partial(handle_limited_client, conf, limiter),
         conf.bind_host, conf.bind_port,
         ssl=ssl_context,
+        ssl_handshake_timeout=ssl_handshake_timeout if ssl_context else None,
         reuse_port=conf.reuse_port)
+
+
+def ensure_open_files_limit(max_connections):
+    '''
+    Raise the soft limit of open files if needed for ``max_connections``. Every
+    connection can hold a socket and a target file open.
+    '''
+    if resource is None:
+        return  # not on Unix
+    needed = 2 * max_connections + 100
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft == resource.RLIM_INFINITY or soft >= needed:
+        return
+    new_soft = needed if hard == resource.RLIM_INFINITY else min(needed, hard)
+    # An unlimited hard limit can still be capped by the system, e.g. by
+    # OPEN_MAX (10240) on macOS, so fall back to that before giving up.
+    for candidate in (new_soft, min(new_soft, 10240)):
+        if candidate <= soft:
+            continue
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (candidate, hard))
+        except (ValueError, OSError) as e:
+            logger.debug('Failed to raise the open files limit to %d: %r', candidate, e)
+            continue
+        logger.debug('Raised the open files limit from %d to %d', soft, candidate)
+        soft = candidate
+        break
+    if soft < needed:
+        logger.warning(
+            'The open files limit (%d) is lower than the %d that max_connections %d can need; '
+            'raise it (ulimit -n) or lower max_connections', soft, needed, max_connections)
+
+
+class ConnectionLimiter:
+
+    warning_interval = 60
+
+    def __init__(self, max_connections):
+        self.max_connections = max_connections
+        self.active = 0
+        self.last_warning = None
+
+
+async def handle_limited_client(conf, limiter, reader, writer):
+    '''Serve a client, or close the connection right away when max_connections are open.'''
+    if limiter.active >= limiter.max_connections:
+        record_connection('rejected')
+        now = monotime()
+        if limiter.last_warning is None or now - limiter.last_warning >= limiter.warning_interval:
+            logger.warning(
+                'Rejecting connection from %s: max_connections (%d) connections are open',
+                writer.get_extra_info('peername'), limiter.max_connections)
+            limiter.last_warning = now
+        writer.close()
+        return
+    limiter.active += 1
+    try:
+        await handle_client(conf, reader, writer)
+    finally:
+        limiter.active -= 1
 
 
 async def handle_client(conf, reader, writer):
     result = 'ok'
     active_connection_inc()
+    addr = writer.get_extra_info('peername')
     try:
-        addr = writer.get_extra_info('peername')
         logger.debug('New client has connected: %s', addr)
         try:
             command, metadata, data = await wait_for(recv_command(reader, first=True), timeout=handshake_timeout)
@@ -153,7 +237,7 @@ async def handle_client(conf, reader, writer):
             result = 'error'
             return
         if command != 'logline-agent-v1':
-            raise Exception(f"Protocol error - received {smart_repr(command)} as first command")
+            raise ProtocolError(f'Expected the logline-agent-v1 command first, received {smart_repr(command)}')
         header = metadata
         if not isinstance(header, dict):
             raise ProtocolError(f'Expected a JSON object as header, received {smart_repr(header)}')
@@ -207,6 +291,10 @@ async def handle_client(conf, reader, writer):
         # reconnect routinely (on every send retry and every rename), so this is
         # not an error and must not inflate the connection / protocol-error counters.
         logger.debug('Client closed connection')
+    except ProtocolError as e:
+        # The client is at fault; a traceback of the server would not help.
+        logger.error('Protocol error from %s: %s', addr, e)
+        result = 'error'
     except Exception as e:
         logger.exception('Failed to handle client: %r', e)
         result = 'error'
@@ -439,7 +527,7 @@ def build_destination_dir(destination_directory, hostname, directory):
 
 def check_client_auth(conf, header_auth):
     if not header_auth:
-        raise Exception('No auth info received in header')
+        raise AuthError('No auth info received in header')
     client_token = header_auth.get('client_token')
     if client_token:
         if not isinstance(client_token, str):
@@ -448,8 +536,8 @@ def check_client_auth(conf, header_auth):
         if sha1_hex(ct_bytes) in conf.client_token_hashes:
             logger.debug('Client token verified with SHA1 hash %s', sha1_hex(ct_bytes))
             return
-        raise Exception(f'Unknown client token; hash: {sha1_hex(ct_bytes)}')
-    raise Exception('Client token was not received in header')
+        raise AuthError(f'Unknown client token; hash: {sha1_hex(ct_bytes)}')
+    raise AuthError('Client token was not received in header')
 
 
 class ConnectionClosed (Exception):
@@ -464,8 +552,17 @@ class ReceivedHTTPRequestError (ProtocolError):
     pass
 
 
+class AuthError (ProtocolError):
+    pass
+
+
 async def recv_command(reader, first=False):
-    line = await reader.readline()
+    try:
+        line = await reader.readline()
+    except ValueError as e:
+        # StreamReader.readline raises ValueError for a line over its 64 KiB limit.
+        record_protocol_error('bad_frame')
+        raise ProtocolError('Command line too long') from e
     if not line:
         raise ConnectionClosed()
     if first and b'HTTP/' in line:
@@ -473,24 +570,15 @@ async def recv_command(reader, first=False):
     try:
         parts = line.decode('ascii').split()
     except UnicodeDecodeError:
+        parts = None
+    if not parts or len(parts) > 3 or not all(is_size(s) for s in parts[1:]):
+        record_protocol_error('bad_frame')
         raise ProtocolError(f"Failed to parse command line: {smart_repr(line)}")
+    command = parts[0]
     if len(parts) == 1:
-        command, = parts
         return command, None, None
-    if len(parts) == 2:
-        command, metadata_size = parts
-        if not metadata_size.isdigit():
-            raise ProtocolError(f"Failed to parse command line: {smart_repr(line)}")
-        metadata_size = int(metadata_size)
-        data_size = None
-    elif len(parts) == 3:
-        command, metadata_size, data_size = parts
-        if not metadata_size.isdigit() or not data_size.isdigit():
-            raise ProtocolError(f"Failed to parse command line: {smart_repr(line)}")
-        metadata_size = int(metadata_size)
-        data_size = int(data_size)
-    else:
-        raise ProtocolError(f"Failed to parse command line: {smart_repr(line)}")
+    metadata_size = int(parts[1])
+    data_size = int(parts[2]) if len(parts) == 3 else None
     if metadata_size > max_metadata_size:
         record_protocol_error('frame_too_large')
         raise ProtocolError(f'Frame too large: {metadata_size} bytes of metadata, max {max_metadata_size}')
@@ -500,20 +588,37 @@ async def recv_command(reader, first=False):
     if data_size is not None and data_size > max_data_size:
         record_protocol_error('frame_too_large')
         raise ProtocolError(f'Frame too large: {data_size} bytes of data, max {max_data_size}')
-    metadata_bytes = await reader.readexactly(metadata_size)
-    metadata = json.loads(metadata_bytes)
-    if data_size is None:
-        data = None
-    elif data_size == 0:
-        data = b''
-    else:
-        data = await reader.readexactly(data_size)
+    try:
+        metadata_bytes, data = await wait_for(read_frame_body(reader, metadata_size, data_size), timeout=frame_read_timeout)
+    except TimeoutError:
+        record_protocol_error('frame_timeout')
+        raise ProtocolError(f'The {command} frame did not arrive within {frame_read_timeout} s') from None
+    try:
+        metadata = json.loads(metadata_bytes)
+    except (ValueError, RecursionError) as e:
+        record_protocol_error('bad_frame')
+        raise ProtocolError(f'Invalid JSON metadata in the {command} frame: {e!r}') from None
     record_bytes_received(metadata_size + (data_size or 0))
     if data is None:
         logger.debug('Received %s %r', command, metadata)
     else:
         logger.debug('Received %s %r + %d B data', command, metadata, len(data))
     return command, metadata, data
+
+
+def is_size(s):
+    return s.isdigit() and len(s) <= max_size_digits
+
+
+async def read_frame_body(reader, metadata_size, data_size):
+    metadata_bytes = await reader.readexactly(metadata_size)
+    if data_size is None:
+        data = None
+    elif data_size == 0:
+        data = b''
+    else:
+        data = await reader.readexactly(data_size)
+    return metadata_bytes, data
 
 
 async def send_reply(writer, status, payload):
