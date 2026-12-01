@@ -50,6 +50,10 @@ Known issues
   lost, but the old segment is not kept separately. The same comparison decides,
   after a failed rename, whether the destination already holds our data, so a
   file that starts alike can be taken as the result of the rename.
+- **During a server outage, a new segment logs a traceback every second.** Its
+  first connection is not retried with a backoff; the coordinator starts the
+  segment again every second instead. This happens at agent startup, and after
+  a sealing segment gives up on a deleted file.
 - **A rotation marker left over from an earlier rotation can be used for the
   next one**, e.g. one created while the agent was not running, because the
   agent takes any unconsumed `.lh-logrotate-waiting` name in the directory.
@@ -86,10 +90,22 @@ Deliberate decisions
 - **The agent retries a failed rename until it succeeds**, waiting 1 s at
   first and up to 30 s between later attempts. A rename the server keeps
   failing, e.g. because it cannot write to the destination directory, is
-  therefore retried forever, and after a seal rename the new live segment waits
-  for it as well. This is intentional: the data stays on the agent's disk,
-  while giving up would leave the old segment under the live name and break the
-  names of the rotated segments.
+  therefore retried for as long as the file exists, and after a seal rename the
+  new live segment waits for it as well. This is intentional: the data stays on
+  the agent's disk, while giving up would leave the old segment under the live
+  name and break the names of the rotated segments. Once the file is deleted,
+  the rule below applies.
+- **The agent gives up on a deleted file that it cannot ship** for
+  `abandon_deleted_files_after_seconds` (2 hours by default), e.g. a rotated log
+  that the rotation tool removed during a long server outage. Holding the file
+  open would keep its disk space in use; giving up loses the part of the file
+  the server does not have yet, which exists nowhere else any more. It is logged
+  as an error and counted in the `logline.agent.segments_abandoned` metric.
+  The time counts from the first failure in a row and resets whenever the
+  server is known to work again. If the agent gives up while sealing, the old
+  data stays under the live name on the server and the next segment seals it
+  as `<name>.<time>.orphan`; if it gives up on the final rename, the segment
+  keeps its `<name>.<iso_dt>` name without `<sha13>`.
 
 ### Server limits
 
