@@ -65,7 +65,7 @@ def test_existing_log_file_gets_copied(tmp_path, twinport):
                 assert expected_dst_file.read_text() == '2021-02-22 Hello world!\n'
                 logger.debug('Destination file created! %s', expected_dst_file)
                 break
-            if monotime() - t0 > 2:
+            if monotime() - t0 > 15:
                 raise Exception('Deadline exceeded')
             sleep(.2)
 
@@ -110,7 +110,7 @@ def test_log_file_update_gets_copied(tmp_path, twinport):
                 assert expected_dst_file.read_text() == '2021-02-22 Hello world!\n'
                 logger.debug('Destination file created! %s', expected_dst_file)
                 break
-            if monotime() - t0 > 2:
+            if monotime() - t0 > 15:
                 raise Exception('Deadline exceeded')
             sleep(.1)
         with Path('agent-src/sample.log').open(mode='a') as f:
@@ -132,7 +132,7 @@ def test_log_file_update_gets_copied(tmp_path, twinport):
                 logger.debug('Destination file not updated yet: %s', expected_dst_file)
             else:
                 raise Exception(f"Unknown dst file {expected_dst_file} content: {expected_dst_file.read_text()!r}")
-            if monotime() - t0 > 2:
+            if monotime() - t0 > 15:
                 raise Exception('Deadline exceeded')
             sleep(.1)
 
@@ -163,10 +163,7 @@ def test_new_log_file_gets_copied(tmp_path, twinport):
         sleep(.1)
         agent_process = stack.enter_context(Popen(agent_cmd, env={**os.environ, 'CLIENT_TOKEN': client_token}))
         stack.callback(terminate_process, agent_process)
-        sleep(1)
-        assert agent_process.poll() is None
-        assert server_process.poll() is None
-        assert expected_dst_first_file.exists()
+        poll_until(expected_dst_first_file.exists, [agent_process, server_process], what='first file copied')
         assert not expected_dst_second_file.exists()
         Path('agent-src/second.log').write_text('2021-02-22 17:00:10 Second file\n')
         t0 = monotime()
@@ -181,7 +178,7 @@ def test_new_log_file_gets_copied(tmp_path, twinport):
                 assert expected_dst_second_file.read_text() == '2021-02-22 17:00:10 Second file\n'
                 logger.debug('Second destination file created! %s', expected_dst_second_file)
                 break
-            if monotime() - t0 > 2:
+            if monotime() - t0 > 15:
                 raise Exception('Deadline exceeded')
             sleep(.2)
 

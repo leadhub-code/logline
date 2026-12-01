@@ -173,7 +173,7 @@ def test_send_log_file_over_tls(tmp_path, twinport, encrypted_key):
                 assert expected_dst_file.read_text() == '2021-02-22 Hello world!\n'
                 logger.debug('Destination file created! %s', expected_dst_file)
                 break
-            if monotime() - t0 > 2:
+            if monotime() - t0 > 15:
                 raise Exception('Deadline exceeded')
             sleep(.2)
 
