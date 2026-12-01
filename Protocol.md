@@ -63,6 +63,9 @@ The server rejects a frame with a protocol error (closing the connection) if
 The handshake must not carry a data payload, so before the client is
 authenticated the server reads at most 64 KiB of handshake metadata.
 
+Once the command line of a frame has arrived, the rest of the frame must arrive
+within 5 minutes. A connection may stay idle between frames for any time.
+
 The agent reads files in chunks of at most 1 MiB, so its frames stay well below
 these limits. Other clients must split larger content into several `data`
 frames.
