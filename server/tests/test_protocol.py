@@ -15,7 +15,7 @@ from types import SimpleNamespace
 
 from pytest import mark, raises
 
-from logline_server import util
+from logline_server import main, util
 from logline_server.main import ProtocolError, decompress_data, handle_client, handle_rename, sha1_b64, sha1_hex
 from logline_server.util import ZstdUnavailableError, zstd
 
@@ -257,14 +257,35 @@ def test_corrupt_compressed_data_is_rejected(tmp_path, compression):
     assert not (dst_dir(tmp_path) / 'app.log').exists()
 
 
-def test_zst_without_zstd_support_fails_only_zst_frames(tmp_path, monkeypatch):
+def without_zstd(monkeypatch):
+    '''Make the server behave as if neither compression.zstd nor backports.zstd were installed.'''
     monkeypatch.setattr(util, 'zstd', None)
+    monkeypatch.setattr(main, 'ZSTD_AVAILABLE', False)
+    monkeypatch.setattr(main, 'ZstdError', util._NoZstdError)
+
+
+def test_zst_without_zstd_support_fails_only_zst_frames(tmp_path, monkeypatch):
+    without_zstd(monkeypatch)
     with raises(ZstdUnavailableError):
         run(decompress_data({'offset': 0, 'compression': 'zst'}, zstd.compress(b'hello')))
     conf = make_conf(tmp_path)
     writer = drive(conf, hello('app.log', b'2026'), data_frame(0, gzip.compress(b'2026 hello'), compression='gzip'))
     assert [r[0] for r in replies(writer)] == ['ok', 'ok']
     assert (dst_dir(tmp_path) / 'app.log').read_bytes() == b'2026 hello'
+
+
+
+def test_startup_warns_without_zstd_support(monkeypatch, caplog):
+    without_zstd(monkeypatch)
+
+    async def fail_create_server(conf):
+        raise RuntimeError('stop after the startup checks')
+
+    monkeypatch.setattr(main, 'init_metrics', lambda conf: None)
+    monkeypatch.setattr(main, 'create_server', fail_create_server)
+    with raises(RuntimeError, match='stop after the startup checks'):
+        run(main.async_main(SimpleNamespace()))
+    assert 'Zstandard decompression is not available' in caplog.text
 
 
 # --- handle_rename unit tests ---------------------------------------------
