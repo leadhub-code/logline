@@ -1,7 +1,9 @@
-# Dependabot keeps the SHA-pinned GitHub Actions, the uv lockfiles and the
-# server's images (Python and uv) up to date, except for new Python minor
-# versions. Updates are grouped per ecosystem to keep the number of pull
-# requests low, and new releases wait a week before they are proposed.
+# Dependabot keeps the SHA-pinned GitHub Actions, the uv lockfiles and the uv
+# image of the server up to date. The server's Python base image is pinned to
+# a minor version (python:3.14-slim), which is moved to a new minor version by
+# hand; patch releases arrive by rebuilding the image. Updates are grouped per
+# ecosystem to keep the number of pull requests low, and new releases wait a
+# week before they are proposed.
 
 version: 2
 

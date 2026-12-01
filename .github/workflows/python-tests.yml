@@ -12,9 +12,11 @@ on:
 permissions:
   contents: read
 
+# Pull request runs are grouped by branch, so a new push cancels the previous
+# run. Other runs are grouped by commit, so every commit on main is tested.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: true
 
 jobs:
 
@@ -31,9 +33,13 @@ jobs:
       uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
     - name: Lint with ruff
       run: |
+        status=0
         for component in agent server e2e_tests; do
-          (cd "$component" && uv run --locked --only-dev ruff check .)
+          echo "::group::$component"
+          (cd "$component" && uv run --locked --only-dev ruff check .) || status=1
+          echo "::endgroup::"
         done
+        exit $status
 
   test_agent:
     name: Agent / Python ${{ matrix.python-version }}

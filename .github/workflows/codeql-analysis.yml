@@ -13,9 +13,11 @@ on:
 permissions:
   contents: read
 
+# Pull request runs are grouped by branch, so a new push cancels the previous
+# run. Other runs are grouped by commit, so every commit on main is tested.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: true
 
 jobs:
 
