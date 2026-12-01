@@ -8,12 +8,15 @@ whole scripted message sequence is queued up front and replayed in one go.
 '''
 
 from asyncio import IncompleteReadError, run
+import gzip
 import json
+import lzma
 from types import SimpleNamespace
 
-from pytest import raises
+from pytest import mark, raises
 
 from logline_server.main import ProtocolError, handle_client, handle_rename, sha1_b64, sha1_hex
+from logline_server.util import zstd
 
 
 CLIENT_TOKEN = 'secret'
@@ -38,8 +41,8 @@ def hello(target, prefix, directory='/var/log', **overrides):
     return frame('logline-agent-v1', header)
 
 
-def data_frame(offset, payload):
-    return frame('data', {'offset': offset, 'compression': None}, payload)
+def data_frame(offset, payload, compression=None):
+    return frame('data', {'offset': offset, 'compression': compression}, payload)
 
 
 def rename_frame(src, dst):
@@ -204,6 +207,41 @@ def test_offset_mismatch_is_rejected(tmp_path):
     # header reply + first data reply only; the bad frame gets no 'ok'
     assert [r[0] for r in replies(writer)] == ['ok', 'ok']
     assert (dst_dir(tmp_path) / 'app.log').read_bytes() == b'hello'
+
+
+@mark.parametrize('compression, compress', [
+    ('gzip', gzip.compress),
+    ('lzma', lzma.compress),
+    ('zst', zstd.compress),
+])
+def test_compressed_data_is_decompressed(tmp_path, compression, compress):
+    conf = make_conf(tmp_path)
+    writer = drive(
+        conf,
+        hello('app.log', b'2026'),
+        data_frame(0, compress(b'2026 hello'), compression=compression),
+        data_frame(10, compress(b' world'), compression=compression),
+    )
+    assert [r[0] for r in replies(writer)] == ['ok', 'ok', 'ok']
+    assert (dst_dir(tmp_path) / 'app.log').read_bytes() == b'2026 hello world'
+
+
+def test_zst_frame_without_content_size_is_decompressed(tmp_path):
+    # Streaming compressors write frames without the content size, which
+    # some zstd bindings cannot decompress in one call.
+    compressor = zstd.ZstdCompressor()
+    payload = compressor.compress(b'2026 streamed') + compressor.flush()
+    conf = make_conf(tmp_path)
+    writer = drive(conf, hello('app.log', b'2026'), data_frame(0, payload, compression='zst'))
+    assert [r[0] for r in replies(writer)] == ['ok', 'ok']
+    assert (dst_dir(tmp_path) / 'app.log').read_bytes() == b'2026 streamed'
+
+
+def test_unsupported_compression_is_rejected(tmp_path):
+    conf = make_conf(tmp_path)
+    writer = drive(conf, hello('app.log', b'2026'), data_frame(0, b'hello', compression='brotli'))
+    assert [r[0] for r in replies(writer)] == ['ok']
+    assert (dst_dir(tmp_path) / 'app.log').read_bytes() == b''
 
 
 # --- handle_rename unit tests ---------------------------------------------

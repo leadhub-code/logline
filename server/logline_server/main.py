@@ -279,7 +279,7 @@ async def apply_data(f, dst_path, metadata, data):
             data = await decompress_zst(data)
         else:
             record_protocol_error('bad_compression')
-            raise Exception(f"Unsupported compression method: {compression}")
+            raise ProtocolError(f'Unsupported compression method: {smart_repr(compression)}')
         record_decompress_duration(compression, monotime() - t0)
     offset = metadata.get('offset')
     if not isinstance(offset, int) or isinstance(offset, bool):
