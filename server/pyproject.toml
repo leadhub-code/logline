@@ -11,6 +11,7 @@ classifiers = [
     "Operating System :: OS Independent",
 ]
 dependencies = [
+    "backports.zstd; python_version < '3.14'",
     "pyyaml",
 ]
 
