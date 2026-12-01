@@ -8,7 +8,7 @@ test:
 	uv run pytest -v --tb=native $(pytest_args) tests
 
 lint:
-	uvx ruff check .
+	uv run ruff check .
 
 image:
 	podman build -t $(image_tag) .
