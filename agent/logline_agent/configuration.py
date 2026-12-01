@@ -1,4 +1,5 @@
 from logging import DEBUG, INFO, getLogger
+from math import isfinite
 import os
 from pathlib import Path
 import re
@@ -169,6 +170,6 @@ def parse_address(s):
 
 
 def parse_positive_number(value, name):
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(value) or value <= 0:
         raise ConfigurationError(f'{name} must be a positive number, got {value!r}')
     return value

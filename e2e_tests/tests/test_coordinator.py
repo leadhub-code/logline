@@ -615,11 +615,12 @@ async def refuse_connection(**kwargs):
     raise ConnectionRefusedError('server is down')
 
 
-async def start_outage_with_rotation(src, dst, conf, monkeypatch):
+async def start_outage_with_rotation(src, dst, conf, monkeypatch, unshipped=True):
     '''
     Stream foo.log, then take the server down for the agent and rotate the file
-    without markers, so that sealing the old segment keeps failing.
-    Return the old (sealing) segment and the path of the rotated file.
+    without markers, so that the old segment keeps failing: on its unshipped
+    data, or, with ``unshipped=False``, on the seal rename.
+    Return the old segment and the path of the rotated file.
     '''
     monkeypatch.setattr(coordinator_module, 'RECONNECT_BACKOFF_MIN_SECONDS', 0.02)
     monkeypatch.setattr(coordinator_module, 'RECONNECT_BACKOFF_MAX_SECONDS', 0.05)
@@ -633,21 +634,31 @@ async def start_outage_with_rotation(src, dst, conf, monkeypatch):
     seg.server = refuse_connection
     coord.server = refuse_connection
     seg.conn.close()
-    with foo.open('ab') as f:
-        f.write(b'2026-01-01 12:00:01 not shipped\n')
+    if unshipped:
+        with foo.open('ab') as f:
+            f.write(b'2026-01-01 12:00:01 not shipped\n')
     rotated = src / 'foo.log.1'
     foo.rename(rotated)
     foo.write_bytes(b'2026-01-01 12:05:00 new file\n')
     return coord, task, seg, rotated
 
 
-def test_deleted_file_is_given_up_on_after_a_long_outage(tmp_path, monkeypatch):
+@pytest.mark.parametrize('unshipped', [True, False], ids=['failing-data', 'failing-seal-rename'])
+def test_deleted_file_is_given_up_on_after_a_long_outage(tmp_path, monkeypatch, unshipped):
     abandoned = []
     monkeypatch.setattr(coordinator_module, 'record_segment_abandoned', lambda: abandoned.append(1))
+    renames = []
+    original_rename = coordinator_module.Segment._rename
+
+    async def tracking_rename(self, src, dst, fail_closed=False):
+        renames.append((src, dst))
+        return await original_rename(self, src, dst, fail_closed=fail_closed)
+
+    monkeypatch.setattr(coordinator_module.Segment, '_rename', tracking_rename)
 
     async def scenario(src, dst, conf):
         conf.abandon_deleted_files_after_seconds = 0.3
-        coord, task, seg, rotated = await start_outage_with_rotation(src, dst, conf, monkeypatch)
+        coord, task, seg, rotated = await start_outage_with_rotation(src, dst, conf, monkeypatch, unshipped)
         try:
             rotated.unlink()  # the rotation tool removes the rotated log
             await wait_until(lambda: seg.task.done())
@@ -656,6 +667,8 @@ def test_deleted_file_is_given_up_on_after_a_long_outage(tmp_path, monkeypatch):
             # The coordinator is not blocked by the failed seal: it moved on to
             # a new live segment for the new file.
             await wait_until(lambda: coord.live is not None and coord.live is not seg)
+            # Without unshipped data the old segment got as far as its seal rename.
+            assert bool(renames) is not unshipped
         finally:
             await cancel(task)
 

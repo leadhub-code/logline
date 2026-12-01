@@ -70,7 +70,7 @@ def test_abandon_deleted_files_after_seconds_can_be_set(temp_dir):
     assert conf.abandon_deleted_files_after_seconds == 600
 
 
-@pytest.mark.parametrize('value', ['0', '-5', 'soon', 'true'])
+@pytest.mark.parametrize('value', ['0', '-5', 'soon', 'true', '.nan', '.inf'])
 def test_abandon_deleted_files_after_seconds_rejects_invalid_values(temp_dir, value):
     with pytest.raises(ConfigurationError, match='abandon_deleted_files_after_seconds'):
         load_conf(temp_dir, BASE_CONF + f'abandon_deleted_files_after_seconds: {value}\n')

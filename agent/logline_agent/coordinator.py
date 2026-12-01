@@ -123,7 +123,8 @@ class Segment:
         except asyncio.CancelledError:
             raise
         except _EndSegment:
-            # Expected end-of-life for an ephemeral orphan segment; already logged.
+            # An ephemeral orphan segment at end of life, or a deleted file given
+            # up on; already logged.
             pass
         except Exception as e:
             logger.exception('Segment %s (target %s) failed: %r', self.file_path, self.target, e)
@@ -178,12 +179,11 @@ class Segment:
 
     async def _drain_until_idle(self):
         '''Orphan completion: drain until no growth for ``seal_idle_seconds``.'''
-        from time import monotonic as monotime
-        last_active = monotime()
+        last_active = monotonic()
         while True:
             if await self._drain_available():
-                last_active = monotime()
-            elif monotime() - last_active > self.conf.seal_idle_seconds:
+                last_active = monotonic()
+            elif monotonic() - last_active > self.conf.seal_idle_seconds:
                 return
             await asyncio.sleep(self.conf.tail_read_interval_seconds)
 
@@ -290,6 +290,9 @@ class Segment:
             chunk = self.file_stream.read(CHUNK_SIZE)
             if not chunk:
                 self._lag = 0
+                # The server has everything readable. After a failure we only
+                # get here through a successful reconnect, so shipping works.
+                self._failing_since = None
                 return sent_any
             try:
                 await self.conn.send_data(pos, chunk)
@@ -337,6 +340,7 @@ class Segment:
                 # Ask it: reconnect targeting the destination; if that holds our
                 # data, the rename is done.
                 if await self._reconnect_to(dst) and self._remote_is_ours():
+                    self._failing_since = None
                     return
                 # Not applied. Reconnect targeting the source and retry the rename
                 # on that connection (the server's rename is idempotent).
@@ -350,6 +354,7 @@ class Segment:
                             'holds a different file'.format(src, dst))
                     logger.info('rename %s -> %s on %s: nothing to rename on the server',
                                 src, dst, self.file_path)
+                    self._failing_since = None
                     return
                 # Retry the first failure right away (the server just answered two
                 # handshakes); back off after that, so a rename the server keeps
@@ -378,8 +383,9 @@ class Segment:
     def _note_failure(self):
         '''
         Record a failure to ship, and give up on the file (raise _EndSegment)
-        once it is deleted and nothing could be shipped for
-        ``abandon_deleted_files_after_seconds``. Holding a deleted file open
+        once it is deleted and shipping has kept failing for
+        ``abandon_deleted_files_after_seconds`` since the first failure in a
+        row (the clock resets whenever the server is known to work again). Holding a deleted file open
         keeps its disk space in use, so a long server outage must not pin
         rotated logs forever. A file that still exists is never given up on.
         '''
@@ -392,7 +398,7 @@ class Segment:
         if fstat(self.file_stream.fileno()).st_nlink > 0:
             return
         logger.error(
-            'Giving up on %s (target %s): the file was deleted and nothing could be shipped for %d s; '
+            'Giving up on %s (target %s): the file was deleted and shipping has kept failing for %d s; '
             'the part the server does not have yet is lost', self.file_path, self.target, now - self._failing_since)
         record_segment_abandoned()
         raise _EndSegment()
