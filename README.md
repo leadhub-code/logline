@@ -348,6 +348,18 @@ effective user, which prevents other users from hijacking the port. Be aware,
 though, that any process running as the same user on the host can join the
 listening group.
 
+Each instance accepts at most `max_connections` concurrent client connections
+(10 000 by default; set it in the config file or with `--max-connections`).
+Further connections are closed right away and counted as `rejected`. Every
+connection can hold a socket and a log file open, so the server raises its open
+files limit to fit when the system allows it, and logs a warning when it
+cannot; raise `ulimit -n` (or `LimitNOFILE=` in systemd) in that case.
+
+A connection is counted only after its TLS handshake, which must finish within
+15 seconds. The limit bounds file descriptors rather than memory: an
+authenticated client can have a frame of up to 16 MiB in flight per connection
+(see [Protocol.md](Protocol.md)).
+
 Monitoring
 ----------
 

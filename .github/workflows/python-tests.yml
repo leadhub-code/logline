@@ -1,5 +1,5 @@
-# This workflow installs dependencies with uv, lints with ruff and runs the
-# test suite across a range of Python versions.
+# This workflow lints all components with ruff and runs the agent and server
+# test suites across the Python versions each component supports.
 # For more information see: https://docs.astral.sh/uv/guides/integration/github/
 
 name: Python tests
@@ -12,50 +12,93 @@ on:
 permissions:
   contents: read
 
+# Pull request runs are grouped by branch, so a new push cancels the previous
+# run. Other runs are grouped by commit, so every commit on main is tested.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: true
+
 jobs:
 
-  test_agent:
-
+  lint:
+    name: Lint
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+    - name: Install uv
+      uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+    - name: Lint with ruff
+      run: |
+        status=0
+        for component in agent server e2e_tests; do
+          echo "::group::$component"
+          (cd "$component" && uv run --locked --only-dev ruff check .) || status=1
+          echo "::endgroup::"
+        done
+        exit $status
+
+  test_agent:
+    name: Agent / Python ${{ matrix.python-version }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
-        python-version: ['3.9', '3.10', '3.11', '3.12', '3.13', '3.14']
+        python-version: ['3.9', '3.10', '3.11', '3.12', '3.13', '3.14', '3.15', '3.15t']
+        # Free-threaded (no GIL) builds run without the otel extra: grpcio has
+        # no free-threaded wheels, so it would be built from source, and its
+        # extension module re-enables the GIL at import. An extension that
+        # re-enables the GIL only warns, so turn that warning into an error to
+        # make sure the job really tests without the GIL.
+        include:
+        - python-version: '3.15t'
+          uv-args: --no-extra otel
+          pytest-args: -W error::RuntimeWarning
 
     steps:
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
     - name: Install uv
-      uses: astral-sh/setup-uv@v6
+      uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
       with:
         python-version: ${{ matrix.python-version }}
-    - name: Lint with ruff
-      run: |
-        cd agent
-        uvx ruff check .
     - name: Test with pytest
       run: |
         cd agent
-        uv run --frozen pytest -v tests
+        uv run --locked --all-extras ${{ matrix.uv-args }} pytest -v --tb=native ${{ matrix.pytest-args }} tests
 
   test_server:
-
+    name: Server / Python ${{ matrix.python-version }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
-        python-version: ['3.9', '3.10', '3.11', '3.12', '3.13', '3.14']
+        python-version: ['3.11', '3.12', '3.13', '3.14', '3.15', '3.15t']
+        # Free-threaded (no GIL) builds run without the otel extra: grpcio has
+        # no free-threaded wheels, so it would be built from source, and its
+        # extension module re-enables the GIL at import. An extension that
+        # re-enables the GIL only warns, so turn that warning into an error to
+        # make sure the job really tests without the GIL.
+        include:
+        - python-version: '3.15t'
+          uv-args: --no-extra otel
+          pytest-args: -W error::RuntimeWarning
 
     steps:
-    - uses: actions/checkout@v6
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
     - name: Install uv
-      uses: astral-sh/setup-uv@v6
+      uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
       with:
         python-version: ${{ matrix.python-version }}
-    - name: Lint with ruff
-      run: |
-        cd server
-        uvx ruff check .
     - name: Test with pytest
       run: |
         cd server
-        uv run --frozen pytest -v tests
+        uv run --locked --all-extras ${{ matrix.uv-args }} pytest -v --tb=native ${{ matrix.pytest-args }} tests
