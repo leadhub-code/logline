@@ -16,7 +16,7 @@ from types import SimpleNamespace
 from pytest import mark, raises
 
 from logline_server import main, util
-from logline_server.main import ProtocolError, decompress_data, handle_client, handle_rename, sha1_b64, sha1_hex
+from logline_server.main import ProtocolError, decompress_data, handle_client, handle_rename, recv_command, sha1_b64, sha1_hex
 from logline_server.util import ZstdUnavailableError, zstd
 
 
@@ -286,6 +286,41 @@ def test_startup_warns_without_zstd_support(monkeypatch, caplog):
     with raises(RuntimeError, match='stop after the startup checks'):
         run(main.async_main(SimpleNamespace()))
     assert 'Zstandard decompression is not available' in caplog.text
+
+
+def test_oversized_metadata_is_rejected_before_reading_it(tmp_path):
+    # Checked before authentication: the header is the first frame.
+    with raises(ProtocolError, match='Frame too large'):
+        run(recv_command(FakeReader(b'logline-agent-v1 %d\n' % (main.max_metadata_size + 1)), first=True))
+    conf = make_conf(tmp_path)
+    writer = drive(conf, b'logline-agent-v1 %d\n' % (main.max_metadata_size + 1))
+    assert replies(writer) == []
+
+
+def test_oversized_data_is_rejected_before_reading_it():
+    with raises(ProtocolError, match='Frame too large'):
+        run(recv_command(FakeReader(b'data 2 %d\n{}' % (main.max_data_size + 1))))
+
+
+@mark.parametrize('compression, compress', [
+    ('gzip', gzip.compress),
+    ('lzma', lzma.compress),
+    ('zst', zstd.compress),
+])
+def test_decompressed_size_is_limited(tmp_path, monkeypatch, compression, compress):
+    monkeypatch.setattr(main, 'max_decompressed_size', 1000)
+    assert run(decompress_data({'compression': compression}, compress(b'x' * 1000))) == b'x' * 1000
+    with raises(ProtocolError, match='exceed 1000 bytes'):
+        run(decompress_data({'compression': compression}, compress(b'x' * 1001)))
+    # A frame of a few kB that expands to 100 MB is rejected after 1001 bytes.
+    bomb = compress(bytes(100 * 1024 * 1024))
+    assert len(bomb) < 100 * 1024
+    with raises(ProtocolError, match='exceed 1000 bytes'):
+        run(decompress_data({'compression': compression}, bomb))
+    conf = make_conf(tmp_path)
+    writer = drive(conf, hello('app.log', b'2026'), data_frame(0, bomb, compression=compression))
+    assert [r[0] for r in replies(writer)] == ['ok']
+    assert not (dst_dir(tmp_path) / 'app.log').exists()
 
 
 # --- handle_rename unit tests ---------------------------------------------

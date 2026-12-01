@@ -30,7 +30,7 @@ from .telemetry import (
     record_write_duration,
     shutdown_metrics,
 )
-from .util import ZSTD_AVAILABLE, ZstdError, decompress_zst
+from .util import ZSTD_AVAILABLE, ZstdError, open_gzip, open_zst, read_limited
 
 
 logger = getLogger(__name__)
@@ -41,6 +41,13 @@ logger = getLogger(__name__)
 # connections are intentionally allowed to stay idle for as long as needed,
 # since the agent only sends data when the watched log grows.
 handshake_timeout = 30
+
+# Upper bounds on a single frame, checked before the frame is read or
+# decompressed, so that a client cannot make the server allocate unbounded
+# memory. The agent sends data in chunks of at most 1 MiB, well below them.
+max_metadata_size = 64 * 1024
+max_data_size = 16 * 1024 * 1024
+max_decompressed_size = 16 * 1024 * 1024
 
 
 def server_main():
@@ -273,22 +280,26 @@ async def decompress_data(metadata, data):
     compression = metadata.get('compression')
     if compression is None:
         return data
+    if compression == 'gzip':
+        open_func = open_gzip
+    elif compression == 'lzma':
+        open_func = lzma.LZMAFile
+    elif compression == 'zst':
+        open_func = open_zst
+    else:
+        record_protocol_error('bad_compression')
+        raise ProtocolError(f'Unsupported compression method: {smart_repr(compression)}')
     t0 = monotime()
     try:
-        if compression == 'gzip':
-            data = await to_thread(gzip.decompress, data)
-        elif compression == 'lzma':
-            data = await to_thread(lzma.decompress, data)
-        elif compression == 'zst':
-            data = await decompress_zst(data)
-        else:
-            record_protocol_error('bad_compression')
-            raise ProtocolError(f'Unsupported compression method: {smart_repr(compression)}')
+        decompressed = await to_thread(read_limited, open_func, data, max_decompressed_size)
     except (gzip.BadGzipFile, EOFError, zlib.error, lzma.LZMAError, ZstdError) as e:
         record_protocol_error('bad_compressed_data')
         raise ProtocolError(f'Failed to decompress {compression} data: {e!r}') from e
+    if decompressed is None:
+        record_protocol_error('decompressed_too_large')
+        raise ProtocolError(f'Decompressed {compression} data exceed {max_decompressed_size} bytes')
     record_decompress_duration(compression, monotime() - t0)
-    return data
+    return decompressed
 
 
 async def apply_data(f, dst_path, metadata, data):
@@ -476,6 +487,11 @@ async def recv_command(reader, first=False):
         data_size = int(data_size)
     else:
         raise ProtocolError(f"Failed to parse command line: {smart_repr(line)}")
+    if metadata_size > max_metadata_size or (data_size or 0) > max_data_size:
+        record_protocol_error('frame_too_large')
+        raise ProtocolError(
+            f'Frame too large: {metadata_size} bytes of metadata (max {max_metadata_size}), '
+            f'{data_size} bytes of data (max {max_data_size})')
     metadata_bytes = await reader.readexactly(metadata_size)
     metadata = json.loads(metadata_bytes)
     if data_size is None:

@@ -49,6 +49,20 @@ The server **must** verify that `offset` equals the current length of the target
 and replies with an explicit protocol error (closing the connection) on mismatch.
 `compression` may be `null`, `"gzip"`, `"lzma"` or `"zst"`.
 
+Size limits
+-----------
+
+The server rejects a frame with a protocol error (closing the connection) if
+
+- its JSON metadata is larger than 64 KiB (this includes the handshake, which is
+  checked before the client is authenticated),
+- its data payload is larger than 16 MiB as sent, or
+- its data payload decompresses to more than 16 MiB.
+
+The agent reads files in chunks of at most 1 MiB, so its frames stay well below
+these limits. Other clients must split larger content into several `data`
+frames.
+
 Rename
 ------
 
