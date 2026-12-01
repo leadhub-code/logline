@@ -23,6 +23,7 @@ class Configuration:
     '''
 
     default_port = 5645
+    default_max_connections = 10000
 
     def __init__(self, args):
         if args.conf:
@@ -57,6 +58,13 @@ class Configuration:
             self.bind_host, self.bind_port = '', self.default_port
 
         self.reuse_port = bool(args.reuse_port or cfg.get('reuse_port'))
+
+        max_connections = args.max_connections
+        if max_connections is None:
+            max_connections = cfg.get('max_connections', self.default_max_connections)
+        if not isinstance(max_connections, int) or isinstance(max_connections, bool) or max_connections < 1:
+            raise ConfigurationError(f'max_connections must be a positive integer, got {max_connections!r}')
+        self.max_connections = max_connections
 
         if args.dest:
             self.destination_directory = Path(args.dest)
