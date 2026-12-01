@@ -152,7 +152,7 @@ async def handle_client(conf, reader, writer):
             logger.info('Client did not send the initial command within %s s, closing connection', handshake_timeout)
             result = 'error'
             return
-        if command != 'logline-agent-v1' or data:
+        if command != 'logline-agent-v1':
             raise Exception(f"Protocol error - received {smart_repr(command)} as first command")
         header = metadata
         if not isinstance(header, dict):

@@ -61,7 +61,7 @@ The server rejects a frame with a protocol error (closing the connection) if
   for anything `xz -9` produces.
 
 The handshake must not carry a data payload, so before the client is
-authenticated the server reads at most 64 KiB of it.
+authenticated the server reads at most 64 KiB of handshake metadata.
 
 The agent reads files in chunks of at most 1 MiB, so its frames stay well below
 these limits. Other clients must split larger content into several `data`
