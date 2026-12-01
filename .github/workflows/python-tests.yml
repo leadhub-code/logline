@@ -51,10 +51,13 @@ jobs:
         python-version: ['3.9', '3.10', '3.11', '3.12', '3.13', '3.14', '3.15', '3.15t']
         # Free-threaded (no GIL) builds run without the otel extra: grpcio has
         # no free-threaded wheels, so it would be built from source, and its
-        # extension module re-enables the GIL at import.
+        # extension module re-enables the GIL at import. An extension that
+        # re-enables the GIL only warns, so turn that warning into an error to
+        # make sure the job really tests without the GIL.
         include:
         - python-version: '3.15t'
           uv-args: --no-extra otel
+          pytest-args: -W error::RuntimeWarning
 
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -67,7 +70,7 @@ jobs:
     - name: Test with pytest
       run: |
         cd agent
-        uv run --locked --all-extras ${{ matrix.uv-args }} pytest -v --tb=native tests
+        uv run --locked --all-extras ${{ matrix.uv-args }} pytest -v --tb=native ${{ matrix.pytest-args }} tests
 
   test_server:
     name: Server / Python ${{ matrix.python-version }}
@@ -79,10 +82,13 @@ jobs:
         python-version: ['3.11', '3.12', '3.13', '3.14', '3.15', '3.15t']
         # Free-threaded (no GIL) builds run without the otel extra: grpcio has
         # no free-threaded wheels, so it would be built from source, and its
-        # extension module re-enables the GIL at import.
+        # extension module re-enables the GIL at import. An extension that
+        # re-enables the GIL only warns, so turn that warning into an error to
+        # make sure the job really tests without the GIL.
         include:
         - python-version: '3.15t'
           uv-args: --no-extra otel
+          pytest-args: -W error::RuntimeWarning
 
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -95,4 +101,4 @@ jobs:
     - name: Test with pytest
       run: |
         cd server
-        uv run --locked --all-extras ${{ matrix.uv-args }} pytest -v --tb=native tests
+        uv run --locked --all-extras ${{ matrix.uv-args }} pytest -v --tb=native ${{ matrix.pytest-args }} tests

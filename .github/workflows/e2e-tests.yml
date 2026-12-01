@@ -29,6 +29,11 @@ jobs:
       fail-fast: false
       matrix:
         python-version: ['3.11', '3.12', '3.13', '3.14', '3.15', '3.15t']
+        # An extension that re-enables the GIL on a free-threaded build only
+        # warns; fail instead, so the job really tests without the GIL.
+        include:
+        - python-version: '3.15t'
+          pytest-args: -W error::RuntimeWarning
 
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -41,4 +46,4 @@ jobs:
     - name: Test with pytest
       run: |
         cd e2e_tests
-        uv run --locked pytest -v --tb=native -p no:logging -n 4 tests
+        uv run --locked pytest -v --tb=native -p no:logging -n 4 ${{ matrix.pytest-args }} tests
