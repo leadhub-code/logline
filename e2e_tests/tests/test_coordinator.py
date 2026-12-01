@@ -741,6 +741,54 @@ def test_rotation_while_agent_is_down(tmp_path):
     run(tmp_path, scenario)
 
 
+def test_adoption_is_retried_after_a_transient_failure(tmp_path, monkeypatch):
+    # Like test_rotation_while_agent_is_down, but the handshake that verifies
+    # the whole server copy (the 3rd connection: sealed name, live name,
+    # verification) fails once, as when the server restarts or rejects a
+    # connection over its limit. Adoption must retry instead of losing the
+    # rotation: without
+    # the retry, its marker is consumed and the new live segment seals the old
+    # copy aside as an orphan, losing the trailing bytes.
+    monkeypatch.setattr(coordinator_module, 'RECONNECT_BACKOFF_MIN_SECONDS', 0.02)
+    monkeypatch.setattr(coordinator_module, 'RECONNECT_BACKOFF_MAX_SECONDS', 0.05)
+
+    async def scenario(src, dst, conf):
+        foo = src / 'foo.log'
+        foo.write_bytes(LINE_ONE)
+        d = dst_dir_for(dst, src)
+        coord, task = start_coordinator(conf, foo)
+        try:
+            await wait_until(lambda: (d / 'foo.log').read_bytes() == LINE_ONE)
+        finally:
+            await cancel(task)
+
+        old = rotate_like_lh_logrotate(src)
+        with old.open('ab') as f:
+            f.write(TRAILING)
+        foo.write_bytes(LINE_TWO)
+        calls = [0]
+        failing_call = 3
+
+        async def flaky_factory(**kwargs):
+            calls[0] += 1
+            if calls[0] == failing_call:
+                raise ConnectionResetError('simulated transient failure')
+            return await connect_to_server(conf=conf, **kwargs)
+
+        coord = PathCoordinator(conf, foo.resolve(), flaky_factory)
+        task = asyncio.create_task(coord.run())
+        try:
+            sealed = d / 'foo.log.{}'.format(ISO)
+            await wait_until(lambda: sealed.exists() and sealed.read_bytes() == LINE_ONE + TRAILING)
+            await wait_until(lambda: (d / 'foo.log').read_bytes() == LINE_TWO)
+            assert not [p for p in d.iterdir() if p.name.endswith('.orphan')]
+            assert calls[0] > failing_call
+        finally:
+            await cancel(task)
+
+    run(tmp_path, scenario)
+
+
 def test_waiting_file_not_ours_is_not_adopted(tmp_path):
     # Negative control: the sealed name on the server holds a different file.
     # The agent must leave it alone and still stream the live file.

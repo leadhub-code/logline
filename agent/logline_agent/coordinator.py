@@ -18,15 +18,17 @@ rename's ack before it starts the new live segment.
 '''
 
 import asyncio
-from asyncio import create_task
+from asyncio import IncompleteReadError, create_task, to_thread
+from base64 import b64encode
 from datetime import datetime, timezone
 from glob import glob
+from hashlib import sha1
 from logging import getLogger
 from os import fstat
 from pathlib import Path
 from time import monotonic
 
-from .client import sha1_b64
+from .client import ClientError, PrefixDigest, sha1_b64
 from .marker_watcher import MarkerWatcher
 from .telemetry import record_bytes_read, record_rotation, record_segment_abandoned, register_lag_source, unregister_lag_source
 
@@ -34,6 +36,10 @@ from .telemetry import record_bytes_read, record_rotation, record_segment_abando
 logger = getLogger(__name__)
 
 CHUNK_SIZE = 2 ** 20
+
+# Failures of an adoption attempt that are worth retrying: network and server
+# availability problems, as opposed to a bug or a deliberate refusal.
+ADOPT_RETRYABLE_ERRORS = (OSError, asyncio.TimeoutError, IncompleteReadError, ClientError)
 
 # How much of a server copy adoption compares with the local file before it
 # renames or appends to that copy. The handshake prefix (50 bytes) is not
@@ -155,7 +161,9 @@ class Segment:
         otherwise seal the old inode's server copy aside as an orphan and lose its
         trailing bytes. Return False (and leave the server alone) when the sealed
         name holds a different file, or, with ``only_if_shipped``, when the
-        server holds no copy of this inode at all.
+        server holds no copy of this inode at all. ``only_if_shipped`` may be a
+        callable; it is then evaluated only when that decision is made, which
+        can be long after the call if the server is unreachable.
         '''
         seal_name = '{}.{}'.format(basename, iso_dt)
         self._pending_seal = (seal_name, False, iso_dt)
@@ -180,7 +188,7 @@ class Segment:
                 self.target = seal_name
                 logger.info('Adopted %s: sealed %s as %s at %d', self.file_path, basename, seal_name,
                             self.conn.header_reply['length'])
-            elif only_if_shipped:
+            elif only_if_shipped() if callable(only_if_shipped) else only_if_shipped:
                 return False
             else:
                 self.target = seal_name
@@ -201,12 +209,27 @@ class Segment:
             return False
         if length <= len(self._handshake_prefix):
             return True
-        self.file_stream.seek(0)
-        head = self.file_stream.read(min(length, ADOPT_VERIFY_MAX_BYTES))
+        # Hash the head in chunks in a thread and send only its digest: up to
+        # 16 MiB per adopted file must neither sit in memory nor block the loop
+        # (lh-logrotate rotates all logs at once, so many files adopt at once).
+        head = await to_thread(self._hash_head, min(length, ADOPT_VERIFY_MAX_BYTES))
         self.conn.close()
         self.conn = await self.server(log_path=self.file_path, target=self.target, log_prefix=head)
         reply = self.conn.header_reply
-        return reply['length'] >= len(head) and reply.get('prefix_sha1') == sha1_b64(head)
+        return reply['length'] >= head.length and reply.get('prefix_sha1') == head.sha1
+
+    def _hash_head(self, length):
+        '''The digest of the first ``length`` bytes of the file (fewer if it is shorter).'''
+        self.file_stream.seek(0)
+        h = sha1()
+        hashed = 0
+        while hashed < length:
+            chunk = self.file_stream.read(min(CHUNK_SIZE, length - hashed))
+            if not chunk:
+                break
+            h.update(chunk)
+            hashed += len(chunk)
+        return PrefixDigest(hashed, b64encode(h.digest()).decode('ascii'))
 
     async def _live_phase(self):
         while self._pending_seal is None:
@@ -588,24 +611,47 @@ class PathCoordinator:
                     logger.warning('Cannot open %s to adopt it: %r', waiting, e)
                 continue
             seg = self._make_segment(f, fstat(f.fileno()).st_ino, target=self.basename, role_live=False)
-            # Once lh-logrotate has compressed it, the archive is (or soon will
-            # be) searchable, so only finish a copy the server already holds:
-            # its finalized name lets live_cleanup remove it. Sending a new copy
-            # could land after live_cleanup ran and stay as a duplicate forever.
-            compressed = self.markers.sha13_for(iso_dt) is not None
-            try:
-                adopted = await seg.adopt(self.basename, iso_dt, only_if_shipped=compressed)
-            except asyncio.CancelledError:
-                seg._close()
-                raise
-            except Exception as e:
-                logger.exception('Adopting %s failed: %r', waiting, e)
-                adopted = False
+            adopted = await self._adopt_with_retries(seg, iso_dt, waiting)
             if adopted:
                 seg.start()
                 self.closing.add(seg)
             else:
                 seg._close()
+
+    async def _adopt_with_retries(self, seg, iso_dt, waiting):
+        '''
+        Run ``seg.adopt`` and retry it after a transient failure (a dropped
+        connection, a server restart or a connection over its limit), which
+        would otherwise lose the rotation for good: its marker is consumed, and
+        the next live segment would seal the old copy aside as an orphan.
+        Give up only on a deleted file, like any segment (``_note_failure``).
+        '''
+        backoff = RECONNECT_BACKOFF_MIN_SECONDS
+        while True:
+            try:
+                # Once lh-logrotate has compressed it, the archive is (or soon
+                # will be) searchable, so only finish a copy the server already
+                # holds: its finalized name lets live_cleanup remove it. Sending a
+                # new copy could land after live_cleanup ran and stay as a
+                # duplicate forever. Checked when the decision is made.
+                return await seg.adopt(
+                    self.basename, iso_dt, only_if_shipped=lambda: self.markers.sha13_for(iso_dt) is not None)
+            except asyncio.CancelledError:
+                seg._close()
+                raise
+            except _EndSegment:
+                return False  # given up on a deleted file; already logged
+            except ADOPT_RETRYABLE_ERRORS as e:
+                try:
+                    seg._note_failure()
+                except _EndSegment:
+                    return False
+                logger.warning('Adopting %s failed: %r; retrying in %.1fs', waiting, e, backoff)
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, RECONNECT_BACKOFF_MAX_SECONDS)
+            except Exception as e:
+                logger.exception('Adopting %s failed: %r', waiting, e)
+                return False
 
     async def _on_new_inode(self, inode):
         f = self.file_path.open('rb')
