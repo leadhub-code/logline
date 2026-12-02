@@ -8,41 +8,41 @@ add fields without breaking older servers.
 
 from typing import Annotated
 
-import msgspec
+from msgspec import Meta, Struct, ValidationError, convert
 
 
 class ProtocolError (Exception):
     pass
 
 
-NonNegativeInt = Annotated[int, msgspec.Meta(ge=0)]
+NonNegativeInt = Annotated[int, Meta(ge=0)]
 
 
-class Prefix (msgspec.Struct):
+class Prefix (Struct):
     length: NonNegativeInt
     sha1: str
 
 
-class Auth (msgspec.Struct):
+class Auth (Struct):
     client_token: str | None = None
 
 
-class Header (msgspec.Struct):
+class Header (Struct):
     '''Metadata of the ``logline-agent-v1`` handshake.'''
-    hostname: Annotated[str, msgspec.Meta(min_length=1)]
+    hostname: Annotated[str, Meta(min_length=1)]
     directory: str
     target: str
     prefix: Prefix
     auth: Auth
 
 
-class DataMeta (msgspec.Struct):
+class DataMeta (Struct):
     '''Metadata of a ``data`` frame.'''
     offset: int
     compression: str | None = None
 
 
-class RenameMeta (msgspec.Struct, rename={'src': 'from', 'dst': 'to'}):
+class RenameMeta (Struct, rename={'src': 'from', 'dst': 'to'}):
     '''Metadata of a ``rename`` frame.'''
     src: str
     dst: str
@@ -63,6 +63,6 @@ def decode(value, model, what):
     if isinstance(value, model):
         return value
     try:
-        return msgspec.convert(value, model, strict=True)
-    except msgspec.ValidationError as e:
+        return convert(value, model, strict=True)
+    except ValidationError as e:
         raise ProtocolError(f'Invalid {what}: {e}') from None
