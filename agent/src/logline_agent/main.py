@@ -127,11 +127,13 @@ def install_stop_handlers(stop):
 
 
 def stop_on_signal(sig, stop):
-    if stop.is_set():
-        logger.info('Received %s, already shutting down', Signals(sig).name)
-        return
     logger.info('Received %s, shutting down', Signals(sig).name)
     stop.set()
+    # Restore the default handlers, so that a second Ctrl+C (KeyboardInterrupt)
+    # or SIGTERM ends a shutdown that takes too long.
+    loop = get_running_loop()
+    for s in (SIGTERM, SIGINT):
+        loop.remove_signal_handler(s)
 
 
 async def stop_tasks(tasks):

@@ -1,5 +1,5 @@
 from argparse import ArgumentParser
-from asyncio import Event, current_task, get_running_loop, run, start_server, to_thread, wait, wait_for
+from asyncio import CancelledError, Event, current_task, get_running_loop, run, start_server, to_thread, wait, wait_for
 from base64 import b64encode
 from functools import partial
 import gzip
@@ -157,6 +157,9 @@ async def async_main(conf):
         await stop.wait()
         # Stop accepting connections, then end the open ones. A frame that is cut
         # off is not acknowledged, so the agent sends it again after reconnecting.
+        # A connection accepted meanwhile (e.g. its TLS handshake ends only now)
+        # is closed as soon as its handler starts.
+        limiter.stopping = True
         server.close()
         await close_clients(limiter.tasks)
         logger.info('Server stopped')
@@ -180,11 +183,13 @@ def install_stop_handlers(stop):
 
 
 def stop_on_signal(sig, stop):
-    if stop.is_set():
-        logger.info('Received %s, already shutting down', Signals(sig).name)
-        return
     logger.info('Received %s, shutting down', Signals(sig).name)
     stop.set()
+    # Restore the default handlers, so that a second Ctrl+C (KeyboardInterrupt)
+    # or SIGTERM ends a shutdown that takes too long.
+    loop = get_running_loop()
+    for s in (SIGTERM, SIGINT):
+        loop.remove_signal_handler(s)
 
 
 async def close_clients(tasks):
@@ -264,10 +269,14 @@ class ConnectionLimiter:
         self.last_warning = None
         # Tasks of the connections being served, to close them on shutdown.
         self.tasks = set()
+        self.stopping = False
 
 
 async def handle_limited_client(conf, limiter, reader, writer):
     '''Serve a client, or close the connection right away when max_connections are open.'''
+    if limiter.stopping:
+        writer.close()
+        return
     if limiter.active >= limiter.max_connections:
         record_connection('rejected')
         now = monotime()
@@ -338,6 +347,10 @@ async def handle_client(conf, reader, writer):
             raise ProtocolError(f'Invalid target: {smart_repr(target)}')
         await serve_client(conf, reader, writer, dst_dir, target, prefix_length)
 
+    except CancelledError:
+        # The server is shutting down (see close_clients).
+        result = 'shutdown'
+        raise
     except ConnectionClosed:
         # A clean socket close is the normal end of a connection: agents close and
         # reconnect routinely (on every send retry and every rename), so this is

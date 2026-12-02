@@ -113,13 +113,19 @@ def init_metrics(conf):
     return provider
 
 
+# How long the export of the last metrics may take at exit. The SDK default is
+# 30 s, longer than `docker stop` waits, when the collector does not answer.
+metrics_shutdown_timeout_millis = 3000
+
+
 def shutdown_metrics(provider):
-    '''Flush the last interval and shut the provider down; safe to call with None.'''
+    '''Export the last metrics and shut the provider down; safe to call with None.'''
     if provider is None:
         return
     try:
-        provider.force_flush()
-        provider.shutdown()
+        # shutdown() exports the last interval itself; a force_flush() before it
+        # would export twice and is not bounded by this timeout.
+        provider.shutdown(timeout_millis=metrics_shutdown_timeout_millis)
     except Exception as e:
         logger.warning('Metrics shutdown failed: %r', e)
 
