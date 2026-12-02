@@ -17,6 +17,7 @@ from time import monotonic as monotime
 import zlib
 
 from .configuration import Configuration, ConfigurationError
+from .protocol import Auth, DataMeta, Header, ProtocolError, RenameMeta, decode
 from .telemetry import (
     active_connection_dec,
     active_connection_inc,
@@ -254,32 +255,13 @@ async def handle_client(conf, reader, writer):
             return
         if command != 'logline-agent-v1':
             raise ProtocolError(f'Expected the logline-agent-v1 command first, received {smart_repr(command)}')
-        header = metadata
-        if not isinstance(header, dict):
-            raise ProtocolError(f'Expected a JSON object as header, received {type(header).__name__}')
-        for field in ('hostname', 'prefix', 'auth'):
-            if not header.get(field):
-                raise ProtocolError(f'Missing required header field: {field}')
-
-        prefix = header['prefix']
-        if not isinstance(prefix, dict):
-            raise ProtocolError(f'Expected a JSON object as prefix, received {smart_repr(prefix)}')
-        prefix_length = prefix.get('length')
-        if not isinstance(prefix_length, int) or isinstance(prefix_length, bool) or prefix_length < 0:
-            raise ProtocolError(f'Invalid prefix length: {smart_repr(prefix_length)}')
+        header = decode(metadata, Header, 'handshake header')
+        prefix_length = header.prefix.length
         if prefix_length > max_prefix_length:
             record_protocol_error('frame_too_large')
             raise ProtocolError(f'Prefix length {prefix_length} exceeds the maximum of {max_prefix_length}')
-        prefix_sha1 = prefix.get('sha1')
-        if not isinstance(prefix_sha1, str):
-            raise ProtocolError(f'Invalid prefix sha1: {smart_repr(prefix_sha1)}')
-
-        auth = header['auth']
-        if not isinstance(auth, dict):
-            # Do not log the value: a misconfigured client may send its token here.
-            raise ProtocolError(f'Expected a JSON object as auth, received {type(auth).__name__}')
         try:
-            check_client_auth(conf, auth)
+            check_client_auth(conf, header.auth)
         except Exception:
             record_auth_failure()
             raise
@@ -289,10 +271,7 @@ async def handle_client(conf, reader, writer):
         # and groups all of a source directory's files, while `target` is the
         # agent-chosen leaf (which differs from the source basename for
         # sealed/finalized segments). The server never derives a filename itself.
-        directory = header.get('directory')
-        if not isinstance(directory, str):
-            raise ProtocolError(f'Invalid directory: {smart_repr(directory)}')
-        dst_dir = build_destination_dir(conf.destination_directory, header['hostname'], directory)
+        dst_dir = build_destination_dir(conf.destination_directory, header.hostname, header.directory)
 
         if not dst_dir.is_dir():
             if not dst_dir.parent.is_dir():
@@ -301,8 +280,8 @@ async def handle_client(conf, reader, writer):
             logger.debug('Creating directory: %s', dst_dir)
             dst_dir.mkdir()
 
-        target = header.get('target')
-        if not isinstance(target, str) or not _is_safe_path_segment(target):
+        target = header.target
+        if not _is_safe_path_segment(target):
             raise ProtocolError(f'Invalid target: {smart_repr(target)}')
         await serve_client(conf, reader, writer, dst_dir, target, prefix_length)
 
@@ -356,23 +335,23 @@ async def serve_client(conf, reader, writer, dst_dir, target, prefix_length):
         while True:
             command, metadata, data = await recv_command(reader)
             if command == 'data':
+                meta = decode(metadata, DataMeta, "'data' metadata")
                 # Decompress before the target is created, so that a malformed
                 # first frame never leaves a stray empty file behind.
-                data = await decompress_data(metadata, data)
+                data = await decompress_data(meta, data)
                 if f is None:
                     # Lazily create the target on the first append. A new target
-                    # has length 0, so the first write must be at integer offset 0.
-                    offset = metadata.get('offset')
-                    if not isinstance(offset, int) or isinstance(offset, bool) or offset != 0:
+                    # has length 0, so the first write must be at offset 0.
+                    if meta.offset != 0:
                         raise ProtocolError(
-                            'First append to a new target {} must be at offset 0, got {!r}'.format(dst_path, offset))
+                            'First append to a new target {} must be at offset 0, got {!r}'.format(dst_path, meta.offset))
                     logger.info('Creating new target: %s', dst_path)
                     # Without O_TRUNC: another connection may have created and
                     # written the target since this one's handshake; truncating
                     # would discard those bytes. apply_data then rejects the
                     # offset 0 frame against the real size.
                     f = os.fdopen(os.open(dst_path, os.O_RDWR | os.O_CREAT, 0o666), 'rb+')
-                await apply_data(f, dst_path, metadata, data)
+                await apply_data(f, dst_path, meta, data)
                 await send_reply(writer, 'ok', None)
             elif command == 'rename':
                 dst_path = handle_rename(dst_dir, dst_path, f, metadata)
@@ -388,9 +367,7 @@ async def decompress_data(metadata, data):
     '''Validate a ``data`` frame and return its decompressed payload.'''
     if not isinstance(data, bytes):
         raise ProtocolError(f"Expected a payload with the 'data' command, received {smart_repr(data)}")
-    if not isinstance(metadata, dict):
-        raise ProtocolError(f"Expected a JSON object as 'data' metadata, received {smart_repr(metadata)}")
-    compression = metadata.get('compression')
+    compression = decode(metadata, DataMeta, "'data' metadata").compression
     if compression is None:
         return data
     if compression == 'gzip':
@@ -420,9 +397,7 @@ async def decompress_data(metadata, data):
 
 async def apply_data(f, dst_path, metadata, data):
     '''Verify the offset, append and flush the decompressed payload of a ``data`` frame.'''
-    offset = metadata.get('offset')
-    if not isinstance(offset, int) or isinstance(offset, bool):
-        raise ProtocolError(f'Invalid data offset: {smart_repr(offset)}')
+    offset = decode(metadata, DataMeta, "'data' metadata").offset
     # Compare with the file's real size, not this fd's position. Another
     # connection to the same target (a stale one the agent abandoned while a
     # frame was still in flight, or a second agent) may have appended since this
@@ -455,12 +430,16 @@ def handle_rename(dst_dir, current_path, f, metadata):
     segment file and the parent directory so neither the final bytes nor the
     rename can be lost on a server crash.
     '''
-    src = metadata.get('from')
-    dst = metadata.get('to')
-    if not isinstance(src, str) or not _is_safe_path_segment(src):
+    try:
+        rename = decode(metadata, RenameMeta, "'rename' metadata")
+    except ProtocolError:
+        record_rename('error')
+        raise
+    src, dst = rename.src, rename.dst
+    if not _is_safe_path_segment(src):
         record_rename('error')
         raise ProtocolError(f'Invalid rename "from": {smart_repr(src)}')
-    if not isinstance(dst, str) or not _is_safe_path_segment(dst):
+    if not _is_safe_path_segment(dst):
         record_rename('error')
         raise ProtocolError(f'Invalid rename "to": {smart_repr(dst)}')
     src_path = dst_dir / src
@@ -574,10 +553,8 @@ def build_destination_dir(destination_directory, hostname, directory):
 def check_client_auth(conf, header_auth):
     if not header_auth:
         raise AuthError('No auth info received in header')
-    client_token = header_auth.get('client_token')
+    client_token = decode(header_auth, Auth, 'auth').client_token
     if client_token:
-        if not isinstance(client_token, str):
-            raise ProtocolError(f'Invalid client token: expected a string, received {type(client_token).__name__}')
         # surrogatepass: a token with lone surrogates (valid JSON escapes) must
         # fail authentication, not crash with the token in the traceback.
         ct_bytes = client_token.encode('utf-8', 'surrogatepass')
@@ -589,10 +566,6 @@ def check_client_auth(conf, header_auth):
 
 
 class ConnectionClosed (Exception):
-    pass
-
-
-class ProtocolError (Exception):
     pass
 
 
