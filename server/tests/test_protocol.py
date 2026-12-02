@@ -318,7 +318,7 @@ def test_zst_without_zstd_support_fails_only_zst_frames(tmp_path, monkeypatch):
 def test_startup_warns_without_zstd_support(monkeypatch, caplog):
     without_zstd(monkeypatch)
 
-    async def fail_create_server(conf):
+    async def fail_create_server(conf, limiter):
         raise RuntimeError('stop after the startup checks')
 
     monkeypatch.setattr(main, 'init_metrics', lambda conf: None)
