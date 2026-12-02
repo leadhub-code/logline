@@ -17,7 +17,7 @@ RUN uv sync --frozen --no-dev --no-install-project --extra otel
 # because pyproject declares license-files = ["LICENSE"], which uv_build
 # validates while building the project.
 COPY README.md LICENSE ./
-COPY logline_server ./logline_server
+COPY src ./src
 RUN uv sync --frozen --no-dev --extra otel
 
 ENV PATH="/src/.venv/bin:$PATH"

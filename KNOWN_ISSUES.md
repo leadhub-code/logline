@@ -45,7 +45,7 @@ Known issues
   local file is recognized as a different file and sealed aside, so a
   truncation that happened while the agent was not running is handled.)
 - **Resuming a segment compares only the first 50 bytes** (`prefix_length_bytes`
-  in `agent/logline_agent/configuration.py`). When the server already holds a
+  in `agent/src/logline_agent/configuration.py`). When the server already holds a
   file under the live name, two different files that start with the same bytes
   look like the same file, so the agent appends to the old one instead of
   sealing it aside. This is most likely for repetitive sources whose segments
@@ -73,7 +73,7 @@ Known issues
   until the agent restarts. Giving up on deleted files (see the deliberate
   decisions) applies only to files that cannot be shipped.
 - **The agent waits up to 300 s for a server reply** (`socket_timeout` in
-  `agent/logline_agent/client.py`, not configurable) and does not enable TCP
+  `agent/src/logline_agent/client.py`, not configurable) and does not enable TCP
   keepalive, so a connection to a vanished server is noticed only when the
   agent sends and that timeout expires.
 - **Adopting rotated files at agent start blocks the path until it is done.**
@@ -102,7 +102,7 @@ Known issues
 ### Server
 
 - **Two connections that create a new destination directory at the same time
-  can race**: `mkdir` without `exist_ok` in `server/logline_server/main.py`
+  can race**: `mkdir` without `exist_ok` in `server/src/logline_server/main.py`
   fails for the slower one, which ends its connection with an error. The agent
   reconnects, so nothing is lost.
 - **Some protocol errors are not counted in the protocol error metric.** Only
@@ -152,7 +152,7 @@ Deliberate decisions
   authenticate with a token, so this is accepted.
 - **A connection is counted against `max_connections` only after its TLS
   handshake.** The handshake is limited to 15 s (`ssl_handshake_timeout` in
-  `server/logline_server/main.py`) instead.
+  `server/src/logline_server/main.py`) instead.
 - **An authenticated connection may stay idle between frames for any time**,
   because the agent sends data only when a log file grows. The first command
   must arrive within 30 s (`handshake_timeout`), and once the command line of a
@@ -166,7 +166,7 @@ Deliberate decisions
   many frames are decompressed at once.
 - **zstd uses the decoder's default window limit (128 MiB)**, the same bound as
   the lzma decoder memory limit (`lzma_memlimit` in
-  `server/logline_server/util.py`); both decode everything that common
+  `server/src/logline_server/util.py`); both decode everything that common
   compressors produce at their highest levels. Streams that need more, such as
   zstd `--long=28` and above or xz with a dictionary over about 128 MiB, are
   rejected.

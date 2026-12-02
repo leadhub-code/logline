@@ -76,7 +76,7 @@ ssl_handshake_timeout = 15
 
 # Largest `prefix.length` accepted in a handshake. The server reads and hashes
 # that much of the target, so it must be bounded. It equals the agent's
-# ADOPT_VERIFY_MAX_BYTES (agent/logline_agent/coordinator.py), the largest
+# ADOPT_VERIFY_MAX_BYTES (agent/src/logline_agent/coordinator.py), the largest
 # prefix the agent sends.
 max_prefix_length = 16 * 1024 * 1024
 
