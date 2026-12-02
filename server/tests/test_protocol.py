@@ -372,9 +372,9 @@ def test_oversized_data_is_rejected_before_reading_it(protocol_errors):
 ])
 def test_decompressed_size_is_limited(tmp_path, monkeypatch, protocol_errors, compression, compress):
     monkeypatch.setattr(main, 'max_decompressed_size', 1000)
-    assert run(decompress_data({'compression': compression}, compress(b'x' * 1000))) == b'x' * 1000
+    assert run(decompress_data({'offset': 0, 'compression': compression}, compress(b'x' * 1000))) == b'x' * 1000
     with raises(ProtocolError, match='exceed 1000 bytes'):
-        run(decompress_data({'compression': compression}, compress(b'x' * 1001)))
+        run(decompress_data({'offset': 0, 'compression': compression}, compress(b'x' * 1001)))
     # A frame of a few kB that expands to 100 MB is rejected without
     # expanding it: decompressing it whole would allocate over 100 MB.
     bomb = compress(bytes(100 * 1024 * 1024))
@@ -384,7 +384,7 @@ def test_decompressed_size_is_limited(tmp_path, monkeypatch, protocol_errors, co
     tracemalloc.reset_peak()
     try:
         with raises(ProtocolError, match='exceed 1000 bytes'):
-            run(decompress_data({'compression': compression}, bomb))
+            run(decompress_data({'offset': 0, 'compression': compression}, bomb))
         peak = tracemalloc.get_traced_memory()[1]
     finally:
         if not was_tracing:
@@ -402,20 +402,20 @@ def test_lzma_stream_needing_too_much_memory_is_rejected(protocol_errors):
     stream = lzma.compress(b'hello', format=lzma.FORMAT_ALONE)
     stream = stream[:1] + struct.pack('<I', 1536 * 1024 * 1024) + stream[5:]
     with raises(ProtocolError, match='Failed to decompress lzma data'):
-        run(decompress_data({'compression': 'lzma'}, stream))
+        run(decompress_data({'offset': 0, 'compression': 'lzma'}, stream))
     assert protocol_errors == ['bad_compressed_data']
 
 
 def test_lzma_data_after_the_last_stream_is_rejected():
     stream = lzma.compress(b'hello')
-    assert run(decompress_data({'compression': 'lzma'}, stream + lzma.compress(b' world'))) == b'hello world'
+    assert run(decompress_data({'offset': 0, 'compression': 'lzma'}, stream + lzma.compress(b' world'))) == b'hello world'
     with raises(ProtocolError, match='Failed to decompress lzma data'):
-        run(decompress_data({'compression': 'lzma'}, stream + b'garbage'))
+        run(decompress_data({'offset': 0, 'compression': 'lzma'}, stream + b'garbage'))
     # A second stream needing too much memory fails, it is not dropped.
     big_dict = lzma.compress(b'world', format=lzma.FORMAT_ALONE)
     big_dict = big_dict[:1] + struct.pack('<I', 1536 * 1024 * 1024) + big_dict[5:]
     with raises(ProtocolError, match='Failed to decompress lzma data'):
-        run(decompress_data({'compression': 'lzma'}, stream + big_dict))
+        run(decompress_data({'offset': 0, 'compression': 'lzma'}, stream + big_dict))
 
 
 # --- handle_rename unit tests ---------------------------------------------

@@ -12,6 +12,7 @@ classifiers = [
 ]
 dependencies = [
     "backports.zstd; python_version < '3.14'",
+    "msgspec>=0.23",
     "pyyaml",
 ]
 
