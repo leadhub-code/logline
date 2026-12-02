@@ -13,12 +13,13 @@ WORKDIR /src
 COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-dev --no-install-project --extra otel
 
-# Then copy the source and install the project itself. LICENSE is required
-# because pyproject declares license-files = ["LICENSE"], which uv_build
-# validates while building the project.
+# Then copy the source and install the project itself, as a built wheel rather
+# than an editable install, so the image runs the packaged code. LICENSE is
+# required because pyproject declares license-files = ["LICENSE"], which
+# uv_build validates while building the project.
 COPY README.md LICENSE ./
 COPY src ./src
-RUN uv sync --frozen --no-dev --extra otel
+RUN uv sync --frozen --no-dev --no-editable --extra otel
 
 ENV PATH="/src/.venv/bin:$PATH"
 
