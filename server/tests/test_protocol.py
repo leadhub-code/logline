@@ -10,6 +10,7 @@ whole scripted message sequence is queued up front and replayed in one go.
 from asyncio import IncompleteReadError, run
 import gzip
 import json
+import logging
 import lzma
 import struct
 import tracemalloc
@@ -464,3 +465,65 @@ def test_prefix_at_the_limit_is_hashed_in_chunks(tmp_path, monkeypatch):
     writer = drive(conf, hello_with_prefix_length('app.log', main.max_prefix_length))
     [(status, payload)] = replies(writer)
     assert payload == {'length': len(content), 'prefix_sha1': sha1_b64(content[:main.max_prefix_length])}
+
+
+def test_client_token_is_not_logged(tmp_path, caplog):
+    token = 'super-secret-client-token'
+    conf = make_conf(tmp_path)
+    conf.client_token_hashes = {sha1_hex(token.encode('utf-8'))}
+    header = json.loads(hello('app.log', b'2026').split(b'\n', 1)[1])
+    header['auth'] = {'client_token': token}
+    with caplog.at_level(logging.DEBUG, logger='logline_server'):
+        writer = drive(conf, frame('logline-agent-v1', header), data_frame(0, b'2026 hello'))
+    assert [r[0] for r in replies(writer)] == ['ok', 'ok']
+    assert 'Received logline-agent-v1' in caplog.text
+    assert token not in caplog.text
+    assert "'client_token': '<redacted>'" in caplog.text
+
+
+@mark.parametrize('auth', [
+    'super-secret-client-token',
+    {'client_token': ['super-secret-client-token']},
+], ids=['auth-is-a-string', 'token-is-not-a-string'])
+def test_malformed_auth_does_not_log_the_token(tmp_path, caplog, auth):
+    header = json.loads(hello('app.log', b'2026').split(b'\n', 1)[1])
+    header['auth'] = auth
+    with caplog.at_level(logging.DEBUG, logger='logline_server'):
+        drive(make_conf(tmp_path), frame('logline-agent-v1', header))
+    assert 'Protocol error' in caplog.text
+    assert 'super-secret-client-token' not in caplog.text
+
+
+def test_loggable_metadata():
+    assert main.loggable_metadata({'a': 1, 'auth': {'client_token': 'topsecret-0123456'}, 'l': [{'client_token': 'x'}]}) == \
+        {'a': 1, 'auth': {'client_token': '<redacted>'}, 'l': [{'client_token': '<redacted>'}]}
+    assert main.loggable_metadata({'auth': 'token-sent-as-auth'}) == {'auth': '<redacted>'}
+
+
+def test_loggable_metadata_bounds_nesting():
+    deep = []
+    for _ in range(2000):
+        deep = [deep]
+    masked = main.loggable_metadata({'a': deep})
+    assert repr(masked).count('[') == main.max_logged_depth - 1
+
+
+@mark.parametrize('header_bytes', [
+    'X{"auth": {"client_token": "super-secret-client-token"}, "target": "app\xff.log"}'.encode('latin-1')[1:],
+    b'\x00\x00' + b'{"auth": {"client_token": "super-secret-client-token"}}',
+], ids=['invalid-utf8', 'looks-like-utf16'])
+def test_undecodable_metadata_does_not_log_the_token(tmp_path, caplog, header_bytes):
+    with caplog.at_level(logging.DEBUG, logger='logline_server'):
+        drive(make_conf(tmp_path), b'logline-agent-v1 %d\n' % len(header_bytes) + header_bytes)
+    assert 'Invalid JSON metadata' in caplog.text
+    assert 'super-secret-client-token' not in caplog.text
+
+
+def test_token_with_a_lone_surrogate_fails_authentication(tmp_path, caplog):
+    header = json.loads(hello('app.log', b'2026').split(b'\n', 1)[1])
+    header['auth'] = {'client_token': 'super-secret-\ud800-client-token'}
+    with caplog.at_level(logging.DEBUG, logger='logline_server'):
+        drive(make_conf(tmp_path), frame('logline-agent-v1', header))
+    assert 'Unknown client token' in caplog.text
+    assert 'super-secret' not in caplog.text
+    assert 'Traceback' not in caplog.text
