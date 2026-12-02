@@ -622,9 +622,9 @@ async def recv_command(reader, first=False):
     record_bytes_received(metadata_size + (data_size or 0))
     if logger.isEnabledFor(DEBUG):
         if data is None:
-            logger.debug('Received %s %r', command, mask_secrets(metadata))
+            logger.debug('Received %s %r', command, loggable_metadata(metadata))
         else:
-            logger.debug('Received %s %r + %d B data', command, mask_secrets(metadata), len(data))
+            logger.debug('Received %s %r + %d B data', command, loggable_metadata(metadata), len(data))
     return command, metadata, data
 
 
@@ -640,35 +640,29 @@ def describe_json_error(e):
     return type(e).__name__
 
 
-def mask_secrets(value, depth=0):
+def loggable_metadata(value, depth=0):
     '''
     Return a copy of decoded JSON metadata that is safe to log: the value of
     every ``client_token`` key, and an ``auth`` value that is not an object (a
-    misconfigured client may send its token there), is shortened to its first
-    and last two characters, like the agent does in its own log. Protocol
-    metadata is shallow; anything nested deeper than ``max_logged_depth`` is
-    replaced with ``...``, which also bounds the recursion.
+    misconfigured client may send its token there), is replaced with
+    ``REDACTED``. No part of a token is logged; a verified token is identified
+    in the log by its SHA-1. Protocol metadata is shallow; anything nested
+    deeper than ``max_logged_depth`` is replaced with ``...``, which also bounds
+    the recursion.
     '''
     if isinstance(value, (dict, list)) and depth >= max_logged_depth:
         return '...'
     if isinstance(value, dict):
         return {
-            k: mask_token(v) if k == 'client_token' or (k == 'auth' and not isinstance(v, dict)) else mask_secrets(v, depth + 1)
+            k: REDACTED if k == 'client_token' or (k == 'auth' and not isinstance(v, dict)) else loggable_metadata(v, depth + 1)
             for k, v in value.items()}
     if isinstance(value, list):
-        return [mask_secrets(v, depth + 1) for v in value]
+        return [loggable_metadata(v, depth + 1) for v in value]
     return value
 
 
+REDACTED = '<redacted>'
 max_logged_depth = 5
-
-
-def mask_token(token):
-    # Short tokens are hidden completely; long ones keep two characters at
-    # each end, enough to tell tokens apart in the log.
-    if isinstance(token, str) and len(token) >= 16:
-        return f'{token[:2]}...{token[-2:]}'
-    return '...'
 
 
 def is_size(s):

@@ -478,7 +478,7 @@ def test_client_token_is_not_logged(tmp_path, caplog):
     assert [r[0] for r in replies(writer)] == ['ok', 'ok']
     assert 'Received logline-agent-v1' in caplog.text
     assert token not in caplog.text
-    assert "'su...en'" in caplog.text
+    assert "'client_token': '<redacted>'" in caplog.text
 
 
 @mark.parametrize('auth', [
@@ -494,16 +494,17 @@ def test_malformed_auth_does_not_log_the_token(tmp_path, caplog, auth):
     assert 'super-secret-client-token' not in caplog.text
 
 
-def test_mask_secrets():
-    assert main.mask_secrets({'a': 1, 'auth': {'client_token': 'topsecret-0123456'}, 'l': [{'client_token': 'short'}]}) == \
-        {'a': 1, 'auth': {'client_token': 'to...56'}, 'l': [{'client_token': '...'}]}
+def test_loggable_metadata():
+    assert main.loggable_metadata({'a': 1, 'auth': {'client_token': 'topsecret-0123456'}, 'l': [{'client_token': 'x'}]}) == \
+        {'a': 1, 'auth': {'client_token': '<redacted>'}, 'l': [{'client_token': '<redacted>'}]}
+    assert main.loggable_metadata({'auth': 'token-sent-as-auth'}) == {'auth': '<redacted>'}
 
 
-def test_mask_secrets_bounds_nesting():
+def test_loggable_metadata_bounds_nesting():
     deep = []
     for _ in range(2000):
         deep = [deep]
-    masked = main.mask_secrets({'a': deep})
+    masked = main.loggable_metadata({'a': deep})
     assert repr(masked).count('[') == main.max_logged_depth - 1
 
 
