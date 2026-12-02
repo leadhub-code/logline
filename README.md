@@ -345,8 +345,8 @@ would be shipped a second time as a separate file.
 
 A rotated log that is still named `foo.log.<iso_dt>.lh-logrotate-waiting` when
 the agent starts is adopted before the new live file is shipped, oldest first.
-The agent continues the server's `foo.log.<iso_dt>` copy if there is one;
-otherwise it renames the server's `foo.log` to `foo.log.<iso_dt>` if that holds
+The agent continues the server's `foo.log.<iso_dt>` copy if there is one (and
+leaves the file alone if that copy holds a different file); otherwise it renames the server's `foo.log` to `foo.log.<iso_dt>` if that holds
 the start of the rotated file; otherwise it sends the file from the beginning,
 unless the rotation tool has already compressed it.
 Rotated files without markers are not adopted. The details are in

@@ -13,8 +13,9 @@ The agent is the sole authority on file identity and rotation. Each connection i
 bound to one explicit **`target`** filename chosen by the agent; the server only
 appends bytes to that target and renames it when told to. It never decides file
 identity from content – it only reports a hash of the target's beginning, which
-the agent uses to decide whether to resume the target or seal it aside; the
-server never uses it for routing or rotation.
+the agent uses to check whether the target holds the start of its file (to
+resume it, seal it aside, or confirm a rename); the server never uses it for
+routing or rotation.
 
 Framing
 -------
@@ -169,7 +170,8 @@ When it renames the connection's own target, which is how the agent uses it,
 the server fsyncs the file; after every successful `rename` frame, including a
 repeated one, it fsyncs the directory. Segments that end with a rename and their
 final names are made durable this way, as far as the fsyncs succeed (a failed
-fsync is only logged). Bytes appended after the last rename, i.e. to the live
+fsync is only logged); a newly created destination directory is not yet fsynced
+into its parent, see [KNOWN_ISSUES.md](KNOWN_ISSUES.md). Bytes appended after the last rename, i.e. to the live
 file and to `.orphan` segments, which get no final rename, are only flushed.
 
 Rotation naming
