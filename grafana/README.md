@@ -18,7 +18,8 @@ collector with the usual translation:
   `host.name` → `host_name`.
 - Counters get a `_total` suffix and byte/second units add `_bytes` / `_seconds`
   (the collector's default `add_metric_suffixes`).
-- Delta temporality is converted to cumulative before storage.
+- Both programs export cumulative temporality by default, so no
+  delta-to-cumulative conversion is needed.
 
 If your collector is configured differently, adjust the metric names in the
 panel `expr` fields.
