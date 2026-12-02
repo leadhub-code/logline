@@ -11,10 +11,15 @@ dependencies = [
 [dependency-groups]
 dev = [
     "pytest",
+    "pytest-timeout>=2",
     "pytest-twinport>=0.3.0",
     "pytest-xdist>=3",
     "ruff>=0.17.6",
 ]
+
+[tool.pytest.ini_options]
+# Fail a hung test instead of letting it run until the CI job's time limit.
+timeout = 120
 
 [tool.uv]
 package = false

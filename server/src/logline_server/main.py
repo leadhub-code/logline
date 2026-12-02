@@ -200,7 +200,9 @@ async def close_clients(tasks):
     Cancel the client handler tasks and wait until they have closed their
     connections. The cancellation is repeated, because before Python 3.12
     ``asyncio.wait_for`` loses it when it arrives together with the result that
-    ``wait_for`` waits for, and the handler then keeps serving.
+    ``wait_for`` waits for, and the handler then keeps serving. A repeated
+    cancellation also interrupts asynchronous cleanup in the handlers; theirs is
+    synchronous.
     '''
     pending = set(tasks)
     if not pending:

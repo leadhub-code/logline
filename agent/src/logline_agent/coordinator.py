@@ -767,8 +767,12 @@ async def cancel_and_wait(tasks, timeout=None):
     limit when None); return the tasks that are still running. The cancellation
     is repeated, because before Python 3.12 ``asyncio.wait_for`` loses it when it
     arrives together with the result that ``wait_for`` waits for, and the task
-    then keeps running.
+    then keeps running. A repeated cancellation also interrupts asynchronous
+    cleanup in the tasks that takes longer than CANCEL_RETRY_SECONDS; the
+    cleanup of segments is synchronous, and the coordinator protects its own
+    with ``_cancel``.
     '''
+    tasks = list(tasks)
     deadline = None if timeout is None else monotonic() + timeout
     pending = {task for task in tasks if not task.done()}
     while pending:
