@@ -128,11 +128,6 @@ Known issues
 
 ### Shutdown
 
-- **On Python 3.11 (server) or 3.9 and 3.10 (agent) a connection can take the
-  whole 5 s `shutdown_timeout` to close** on SIGTERM or SIGINT. Before Python
-  3.12, `asyncio.wait_for` can lose a cancellation that arrives together with
-  the result it waits for; the connection then waits for its next command or
-  reply, until the timeout ends and `asyncio.run` cancels it again.
 - **The agent's exit can wait for a DNS lookup.** `asyncio.run` waits for the
   threads of the default executor at exit, and resolving the server's host name
   runs there, so during a DNS outage the exit can take as long as the lookup.

@@ -91,6 +91,9 @@ max_size_digits = 12
 # server.
 shutdown_timeout = 5
 
+# How often the cancellation of a client handler is repeated during shutdown.
+cancel_retry_seconds = 0.1
+
 
 def server_main():
     p = ArgumentParser()
@@ -193,14 +196,24 @@ def stop_on_signal(sig, stop):
 
 
 async def close_clients(tasks):
-    '''Cancel the client handler tasks and wait until they have closed their connections.'''
-    tasks = list(tasks)
-    if not tasks:
+    '''
+    Cancel the client handler tasks and wait until they have closed their
+    connections. The cancellation is repeated, because before Python 3.12
+    ``asyncio.wait_for`` loses it when it arrives together with the result that
+    ``wait_for`` waits for, and the handler then keeps serving.
+    '''
+    pending = set(tasks)
+    if not pending:
         return
-    logger.info('Closing %d client connections', len(tasks))
-    for task in tasks:
-        task.cancel()
-    _, pending = await wait(tasks, timeout=shutdown_timeout)
+    logger.info('Closing %d client connections', len(pending))
+    deadline = monotime() + shutdown_timeout
+    while pending:
+        for task in pending:
+            task.cancel()
+        wait_seconds = min(cancel_retry_seconds, deadline - monotime())
+        if wait_seconds <= 0:
+            break
+        _, pending = await wait(pending, timeout=wait_seconds)
     if pending:
         logger.warning('%d client connections did not close within %s s', len(pending), shutdown_timeout)
 

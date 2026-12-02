@@ -592,11 +592,9 @@ class PathCoordinator:
                     self.last_inode = inode
                 await asyncio.sleep(self.conf.tail_read_interval_seconds)
         finally:
-            marker_task.cancel()
             await _cancel(marker_task)
             for seg in [self.live, *self.closing]:
                 if seg is not None and seg.task is not None:
-                    seg.task.cancel()
                     await _cancel(seg.task)
 
     async def _adopt_waiting(self):
@@ -759,8 +757,46 @@ class PathCoordinator:
             return None
 
 
+# How often a cancellation is repeated until the task ends, see cancel_and_wait.
+CANCEL_RETRY_SECONDS = 0.1
+
+
+async def cancel_and_wait(tasks, timeout=None):
+    '''
+    Cancel ``tasks`` and wait until they end, at most ``timeout`` seconds (no
+    limit when None); return the tasks that are still running. The cancellation
+    is repeated, because before Python 3.12 ``asyncio.wait_for`` loses it when it
+    arrives together with the result that ``wait_for`` waits for, and the task
+    then keeps running.
+    '''
+    deadline = None if timeout is None else monotonic() + timeout
+    pending = {task for task in tasks if not task.done()}
+    while pending:
+        for task in pending:
+            task.cancel()
+        wait_seconds = CANCEL_RETRY_SECONDS
+        if deadline is not None:
+            wait_seconds = min(wait_seconds, deadline - monotonic())
+            if wait_seconds <= 0:
+                break
+        _, pending = await asyncio.wait(pending, timeout=wait_seconds)
+    for task in tasks:
+        if task.done() and not task.cancelled():
+            task.exception()  # retrieve it, so that asyncio does not log it as never retrieved
+    return pending
+
+
 async def _cancel(task):
-    try:
-        await task
-    except (asyncio.CancelledError, Exception):
-        pass
+    '''
+    Cancel ``task`` and wait until it ends, ignoring how it ended. This is
+    cleanup code, so a cancellation of the caller meanwhile does not interrupt
+    it (the caller is already ending).
+    '''
+    while not task.done():
+        task.cancel()
+        try:
+            await asyncio.wait({task}, timeout=CANCEL_RETRY_SECONDS)
+        except asyncio.CancelledError:
+            pass
+    if not task.cancelled():
+        task.exception()  # retrieve it, so that asyncio does not log it as never retrieved

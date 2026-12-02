@@ -5,7 +5,7 @@ import os
 from os import chdir
 from pathlib import Path
 from socket import getfqdn
-from subprocess import Popen, check_call
+from subprocess import Popen, TimeoutExpired, check_call
 from time import monotonic as monotime
 from time import sleep
 
@@ -261,7 +261,17 @@ def test_rotate_log_file(tmp_path, twinport):
         assert not sealed.exists()
 
 
-def terminate_process(p):
+def terminate_process(p, timeout=10):
+    '''
+    Stop the process with SIGTERM. A process that does not exit in time is
+    killed and fails the test, instead of hanging it in Popen.__exit__.
+    '''
     if p.poll() is None:
         logger.info('Terminating process %s args: %s', p.pid, ' '.join(p.args))
         p.terminate()
+        try:
+            p.wait(timeout=timeout)
+        except TimeoutExpired:
+            p.kill()
+            p.wait()
+            raise AssertionError('{} did not exit within {} s after SIGTERM'.format(' '.join(p.args), timeout)) from None
