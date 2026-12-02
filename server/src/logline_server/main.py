@@ -578,7 +578,9 @@ def check_client_auth(conf, header_auth):
     if client_token:
         if not isinstance(client_token, str):
             raise ProtocolError(f'Invalid client token: expected a string, received {type(client_token).__name__}')
-        ct_bytes = client_token.encode('utf-8')
+        # surrogatepass: a token with lone surrogates (valid JSON escapes) must
+        # fail authentication, not crash with the token in the traceback.
+        ct_bytes = client_token.encode('utf-8', 'surrogatepass')
         if sha1_hex(ct_bytes) in conf.client_token_hashes:
             logger.debug('Client token verified with SHA1 hash %s', sha1_hex(ct_bytes))
             return
@@ -643,7 +645,7 @@ async def recv_command(reader, first=False):
         metadata = json.loads(metadata_bytes)
     except (ValueError, RecursionError) as e:
         record_protocol_error('bad_frame')
-        raise ProtocolError(f'Invalid JSON metadata in the {command} frame: {e!r}') from None
+        raise ProtocolError(f'Invalid JSON metadata in the {command} frame: {describe_json_error(e)}') from None
     record_bytes_received(metadata_size + (data_size or 0))
     if logger.isEnabledFor(DEBUG):
         if data is None:
@@ -651,6 +653,18 @@ async def recv_command(reader, first=False):
         else:
             logger.debug('Received %s %r + %d B data', command, mask_secrets(metadata), len(data))
     return command, metadata, data
+
+
+def describe_json_error(e):
+    '''
+    Describe why metadata is not valid JSON without quoting it: the repr of a
+    UnicodeDecodeError contains the whole input, client token included.
+    '''
+    if isinstance(e, UnicodeDecodeError):
+        return f'{type(e).__name__} at byte {e.start}: {e.reason}'
+    if isinstance(e, json.JSONDecodeError):
+        return f'{type(e).__name__}: {e.msg} at position {e.pos}'
+    return type(e).__name__
 
 
 def mask_secrets(value, depth=0):
@@ -677,7 +691,9 @@ max_logged_depth = 5
 
 
 def mask_token(token):
-    if isinstance(token, str) and len(token) > 8:
+    # Short tokens are hidden completely; long ones keep two characters at
+    # each end, enough to tell tokens apart in the log.
+    if isinstance(token, str) and len(token) >= 16:
         return f'{token[:2]}...{token[-2:]}'
     return '...'
 

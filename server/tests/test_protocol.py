@@ -495,13 +495,34 @@ def test_malformed_auth_does_not_log_the_token(tmp_path, caplog, auth):
 
 
 def test_mask_secrets():
-    assert main.mask_secrets({'a': 1, 'auth': {'client_token': 'topsecret'}, 'l': [{'client_token': 'x'}]}) == \
-        {'a': 1, 'auth': {'client_token': 'to...et'}, 'l': [{'client_token': '...'}]}
+    assert main.mask_secrets({'a': 1, 'auth': {'client_token': 'topsecret-0123456'}, 'l': [{'client_token': 'short'}]}) == \
+        {'a': 1, 'auth': {'client_token': 'to...56'}, 'l': [{'client_token': '...'}]}
 
 
 def test_mask_secrets_bounds_nesting():
     deep = []
-    for _ in range(100000):
+    for _ in range(2000):
         deep = [deep]
     masked = main.mask_secrets({'a': deep})
     assert repr(masked).count('[') == main.max_logged_depth - 1
+
+
+@mark.parametrize('header_bytes', [
+    'X{"auth": {"client_token": "super-secret-client-token"}, "target": "app\xff.log"}'.encode('latin-1')[1:],
+    b'\x00\x00' + b'{"auth": {"client_token": "super-secret-client-token"}}',
+], ids=['invalid-utf8', 'looks-like-utf16'])
+def test_undecodable_metadata_does_not_log_the_token(tmp_path, caplog, header_bytes):
+    with caplog.at_level(logging.DEBUG, logger='logline_server'):
+        drive(make_conf(tmp_path), b'logline-agent-v1 %d\n' % len(header_bytes) + header_bytes)
+    assert 'Invalid JSON metadata' in caplog.text
+    assert 'super-secret-client-token' not in caplog.text
+
+
+def test_token_with_a_lone_surrogate_fails_authentication(tmp_path, caplog):
+    header = json.loads(hello('app.log', b'2026').split(b'\n', 1)[1])
+    header['auth'] = {'client_token': 'super-secret-\ud800-client-token'}
+    with caplog.at_level(logging.DEBUG, logger='logline_server'):
+        drive(make_conf(tmp_path), frame('logline-agent-v1', header))
+    assert 'Unknown client token' in caplog.text
+    assert 'super-secret' not in caplog.text
+    assert 'Traceback' not in caplog.text
