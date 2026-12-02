@@ -6,6 +6,11 @@ that looks like a problem but is intentional. Code reviews should not report
 these again; if one of them becomes worth fixing, move it into an issue or a
 pull request and remove it from here.
 
+The closed pull request #12 has implementations of some of these (truncation
+while tailing, releasing deleted paths, first-connect backoff with jitter,
+the `mkdir` race, a configurable reply timeout and agent-side keepalive),
+written against an older coordinator.
+
 Known issues
 ------------
 
@@ -54,12 +59,23 @@ Known issues
   first attempt compares up to 16 MiB instead.
 - **During a server outage, a new segment logs a traceback every second.** Its
   first connection is not retried with a backoff; the coordinator starts the
-  segment again every second instead. This happens at agent startup (for a
+  segment again every second instead. No backoff in the agent has jitter, so
+  after a server restart all agents reconnect at about the same moment. This happens at agent startup (for a
   path with rotated files to adopt, only after their adoption), and after a
   sealing segment gives up on a deleted file. While this repeats, the
   `shipping_delay` gauge stays at about a second, because every new segment
   starts its own clock, and `shipping_lag` reports the whole file, because no
   handshake has told the segment how much the server has.
+- **A tailed file that is deleted without a rotation is kept open forever**,
+  e.g. the `*-json.log` of a removed Docker container. The agent never stops
+  watching a path it has once found, so the segment keeps the deleted file open
+  (its disk space is not freed) and the path keeps counting in `files_watched`,
+  until the agent restarts. Giving up on deleted files (see the deliberate
+  decisions) applies only to files that cannot be shipped.
+- **The agent waits up to 300 s for a server reply** (`socket_timeout` in
+  `agent/logline_agent/client.py`, not configurable) and does not enable TCP
+  keepalive, so a connection to a vanished server is noticed only when the
+  agent sends and that timeout expires.
 - **Adopting rotated files at agent start blocks the path until it is done.**
   With the server unreachable, the live file of that path is not shipped and new
   rotations are not noticed until the server is back (or the agent gives up on
@@ -85,6 +101,10 @@ Known issues
 
 ### Server
 
+- **Two connections that create a new destination directory at the same time
+  can race**: `mkdir` without `exist_ok` in `server/logline_server/main.py`
+  fails for the slower one, which ends its connection with an error. The agent
+  reconnects, so nothing is lost.
 - **Some protocol errors are not counted in the protocol error metric.** Only
   `offset_mismatch`, `bad_compression`, `bad_compressed_data`, `bad_frame`,
   `frame_too_large`, `frame_timeout`, `decompressed_too_large` and
