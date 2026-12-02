@@ -256,7 +256,7 @@ async def handle_client(conf, reader, writer):
             raise ProtocolError(f'Expected the logline-agent-v1 command first, received {smart_repr(command)}')
         header = metadata
         if not isinstance(header, dict):
-            raise ProtocolError(f'Expected a JSON object as header, received {smart_repr(header)}')
+            raise ProtocolError(f'Expected a JSON object as header, received {type(header).__name__}')
         for field in ('hostname', 'prefix', 'auth'):
             if not header.get(field):
                 raise ProtocolError(f'Missing required header field: {field}')
@@ -276,7 +276,8 @@ async def handle_client(conf, reader, writer):
 
         auth = header['auth']
         if not isinstance(auth, dict):
-            raise ProtocolError(f'Expected a JSON object as auth, received {smart_repr(auth)}')
+            # Do not log the value: a misconfigured client may send its token here.
+            raise ProtocolError(f'Expected a JSON object as auth, received {type(auth).__name__}')
         try:
             check_client_auth(conf, auth)
         except Exception:
@@ -576,7 +577,7 @@ def check_client_auth(conf, header_auth):
     client_token = header_auth.get('client_token')
     if client_token:
         if not isinstance(client_token, str):
-            raise ProtocolError(f'Invalid client token: {smart_repr(client_token)}')
+            raise ProtocolError(f'Invalid client token: expected a string, received {type(client_token).__name__}')
         ct_bytes = client_token.encode('utf-8')
         if sha1_hex(ct_bytes) in conf.client_token_hashes:
             logger.debug('Client token verified with SHA1 hash %s', sha1_hex(ct_bytes))
@@ -644,11 +645,41 @@ async def recv_command(reader, first=False):
         record_protocol_error('bad_frame')
         raise ProtocolError(f'Invalid JSON metadata in the {command} frame: {e!r}') from None
     record_bytes_received(metadata_size + (data_size or 0))
-    if data is None:
-        logger.debug('Received %s %r', command, metadata)
-    else:
-        logger.debug('Received %s %r + %d B data', command, metadata, len(data))
+    if logger.isEnabledFor(DEBUG):
+        if data is None:
+            logger.debug('Received %s %r', command, mask_secrets(metadata))
+        else:
+            logger.debug('Received %s %r + %d B data', command, mask_secrets(metadata), len(data))
     return command, metadata, data
+
+
+def mask_secrets(value, depth=0):
+    '''
+    Return a copy of decoded JSON metadata that is safe to log: the value of
+    every ``client_token`` key, and an ``auth`` value that is not an object (a
+    misconfigured client may send its token there), is shortened to its first
+    and last two characters, like the agent does in its own log. Protocol
+    metadata is shallow; anything nested deeper than ``max_logged_depth`` is
+    replaced with ``...``, which also bounds the recursion.
+    '''
+    if isinstance(value, (dict, list)) and depth >= max_logged_depth:
+        return '...'
+    if isinstance(value, dict):
+        return {
+            k: mask_token(v) if k == 'client_token' or (k == 'auth' and not isinstance(v, dict)) else mask_secrets(v, depth + 1)
+            for k, v in value.items()}
+    if isinstance(value, list):
+        return [mask_secrets(v, depth + 1) for v in value]
+    return value
+
+
+max_logged_depth = 5
+
+
+def mask_token(token):
+    if isinstance(token, str) and len(token) > 8:
+        return f'{token[:2]}...{token[-2:]}'
+    return '...'
 
 
 def is_size(s):
