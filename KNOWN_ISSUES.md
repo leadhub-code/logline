@@ -105,6 +105,12 @@ Known issues
   can race**: `mkdir` without `exist_ok` in `server/src/logline_server/main.py`
   fails for the slower one, which ends its connection with an error. The agent
   reconnects, so nothing is lost.
+- **New destination directories are not fsynced into their parents.** The
+  handshake creates `<hostname>` and `<mangled-directory>` without an fsync of
+  the parent directory, so after a server crash the first segments in a new
+  directory can lose their directory entry even though their rename was
+  fsynced. A failed fsync on a rename is only logged, and the agent still gets
+  `ok`.
 - **Some protocol errors are not counted in the protocol error metric.** Only
   `offset_mismatch`, `bad_compression`, `bad_compressed_data`, `bad_frame`,
   `frame_too_large`, `frame_timeout`, `decompressed_too_large` and
@@ -154,8 +160,8 @@ Deliberate decisions
   handshake.** The handshake is limited to 15 s (`ssl_handshake_timeout` in
   `server/src/logline_server/main.py`) instead.
 - **An authenticated connection may stay idle between frames for any time**,
-  because the agent sends data only when a log file grows. The first command
-  must arrive within 30 s (`handshake_timeout`), and once the command line of a
+  because the agent sends data only when a log file grows. The complete first
+  frame must arrive within 30 s (`handshake_timeout`), and once the command line of a
   frame has arrived, the rest of the frame must arrive within 5 minutes
   (`frame_read_timeout`). Reading a command line has no timeout of its own, but
   it is limited to 64 KiB.

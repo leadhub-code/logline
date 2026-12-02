@@ -13,7 +13,8 @@ The agent is the sole authority on file identity and rotation. Each connection i
 bound to one explicit **`target`** filename chosen by the agent; the server only
 appends bytes to that target and renames it when told to. It never decides file
 identity from content – it only reports a hash of the target's beginning, which
-the agent uses as an integrity check; it is never used for routing or rotation.
+the agent uses to decide whether to resume the target or seal it aside; the
+server never uses it for routing or rotation.
 
 Framing
 -------
@@ -41,12 +42,15 @@ malformed frame, and so on – the server logs it and closes the connection
 its complete first frame within 30 seconds, a TLS connection whose handshake
 takes longer than 15 seconds, and any connection beyond its `max_connections`
 limit (10 000 by default) right after accepting it (after the TLS handshake when
-TLS is used). The server enables TCP keepalive (first probe after 60 s idle), so
-it also closes connections whose peer has vanished. The only exception is a first line that
-looks like an HTTP request: the server answers it with an HTTP 404 response
-before closing. The agent normally treats a closed connection as a failure and
-reconnects; the handshake reply then tells it where to resume. (The agent also
-understands an `error` reply line, but the server never sends one.)
+TLS is used). The only exception is a first line that looks like an HTTP
+request: the server answers it with an HTTP 404 response before closing. The
+agent normally treats a closed connection as a failure and reconnects; the
+handshake reply then tells it where to resume. (The agent also understands an
+`error` reply line, but the server never sends one.)
+
+The server enables TCP keepalive (on Linux the first probe after 60 s idle, then
+up to 6 probes 10 s apart), so it also closes a connection whose peer has
+vanished, after about 2 minutes.
 
 Handshake
 ---------
@@ -64,7 +68,7 @@ All handshake fields are required:
 | Field | Type |
 | --- | --- |
 | `hostname` | file name (see [Framing](#framing)) |
-| `directory` | string |
+| `directory` | string without a NUL character, not `.` or `..` once mangled (see below) |
 | `target` | file name |
 | `prefix.length` | integer ≥ 0, at most 16 MiB |
 | `prefix.sha1` | string |
@@ -122,8 +126,10 @@ if
 - its `lzma` payload needs more than 128 MiB of decoder memory, which is enough
   for anything `xz -9` produces, or
 - its `zst` payload needs a window larger than 128 MiB (zstd `--long=28` and
-  above). A server without zstd support (a Python 3.14+ build without
-  `compression.zstd`) cannot accept `zst` payloads at all.
+  above).
+
+A server without zstd support (a Python 3.14+ build without `compression.zstd`)
+cannot accept `zst` payloads at all.
 
 The handshake must not carry a data payload, so before the client is
 authenticated the server reads at most a 64 KiB command line and 64 KiB of
@@ -162,8 +168,9 @@ target.
 When it renames the connection's own target, which is how the agent uses it,
 the server fsyncs the file; after every successful `rename` frame, including a
 repeated one, it fsyncs the directory. Segments that end with a rename and their
-final names are therefore crash-durable; bytes appended after the last rename
-(e.g. to an `.orphan` segment, which gets no final rename) are only flushed.
+final names are made durable this way, as far as the fsyncs succeed (a failed
+fsync is only logged). Bytes appended after the last rename, i.e. to the live
+file and to `.orphan` segments, which get no final rename, are only flushed.
 
 Rotation naming
 ---------------
@@ -189,9 +196,9 @@ foo.log.orphan                           (the same for an ephemeral source)
 ```
 
 In an `.orphan` name, `<iso_dt>` is the agent's own UTC time when it seals the
-segment. The agent also seals a target aside as an orphan when, at connect, the
-server's copy is not the file it is about to stream (it is longer than the local
-file, or `prefix_sha1` differs).
+segment. The agent also seals a target aside as an orphan when a new live
+segment first connects and the server's copy is not the file it is about to
+stream (it is longer than the local file, or `prefix_sha1` differs).
 
 Sources configured as **ephemeral** in the agent (see the agent's `ephemeral`
 config key) rotate frequently without lh-logrotate markers — Docker's

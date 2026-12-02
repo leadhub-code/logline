@@ -135,7 +135,8 @@ How the mirror looks
 The server stores every file under `<dest>/<hostname>/<mangled-directory>/`,
 where `<hostname>` is what `socket.getfqdn()` returns on the agent's machine
 and `<mangled-directory>` is the directory of the resolved (symlink-free) source
-file path with every `/` replaced with `~` (so a symlinked log is mirrored under
+file path with the leading `/` removed and every other `/` replaced with `~`
+(so a symlinked log is mirrored under
 its target's directory and name). For example:
 
 ```
@@ -312,11 +313,11 @@ in detail in [Protocol.md](Protocol.md).
 ### Rotation markers
 
 A rotation tool can control the names of the rotated segments through the file
-names it uses. The agent watches the names of the files in the log's directory
-(it reads a file only to [adopt](#agent-restarts) it at start). When it finds
-one of the names below, it
-copies the timestamp and the hash from it instead of inventing its own, so the
-mirror uses the same names as the tool's archive:
+names it uses. The agent looks only at the names of the other files in the
+log's directory and does not read them (except a `.lh-logrotate-waiting` file
+that it [adopts](#agent-restarts) at start). When it finds one of the names
+below, it copies the timestamp and the hash from it instead of inventing its
+own, so the mirror uses the same names as the tool's archive:
 
 | File name | Effect |
 | --- | --- |
@@ -343,23 +344,25 @@ would be shipped a second time as a separate file.
 ### Agent restarts
 
 A rotated log that is still named `foo.log.<iso_dt>.lh-logrotate-waiting` when
-the agent starts is adopted before the new live file is shipped, oldest first:
-the agent continues the server's `foo.log.<iso_dt>` copy, renames the server's
-`foo.log` to it when that holds the start of the rotated file, or sends the
-file from the beginning (but not once the rotation tool has compressed it).
+the agent starts is adopted before the new live file is shipped, oldest first.
+The agent continues the server's `foo.log.<iso_dt>` copy if there is one;
+otherwise it renames the server's `foo.log` to `foo.log.<iso_dt>` if that holds
+the start of the rotated file; otherwise it sends the file from the beginning,
+unless the rotation tool has already compressed it.
 Rotated files without markers are not adopted. The details are in
 [Protocol.md](Protocol.md#agent-restarts) and the limits in
 [KNOWN_ISSUES.md](KNOWN_ISSUES.md).
 
-### Deleted files during a server outage
+### Deleted files that cannot be shipped
 
-When the server is unreachable for a long time, the rotation tool may delete a
-rotated log that the agent has not shipped completely yet. The agent keeps such
-a file open, so that it can still ship it, for
-`abandon_deleted_files_after_seconds` (2 hours by default, counted from the
-first failure in a row), then gives it up so that its disk space is freed. The
-unshipped rest of the file is lost; this is logged as an error and counted in
-the `logline.agent.segments_abandoned` metric.
+When the server is unreachable or keeps failing for a long time, the rotation
+tool may delete a rotated log that the agent has not shipped completely yet.
+The agent keeps such a file open, so that it can still ship it, but gives it up
+once shipping it has kept failing for `abandon_deleted_files_after_seconds`
+(2 hours by default), so that its disk space is freed. The time counts from the
+first failure in a row, not from the deletion, and resets when the server works
+again. The part not yet shipped is then lost; this is logged as an error and
+counted in the `logline.agent.segments_abandoned` metric.
 
 Ephemeral log sources
 ---------------------
@@ -393,10 +396,10 @@ Scaling the server
 ------------------
 
 A single server instance runs one `asyncio` event loop (only hashing and
-decompression use a thread pool), so it uses about one CPU core. To use more
-cores you can run
-multiple instances listening on the same address by passing the `--reuse-port`
-option (which sets the `SO_REUSEPORT` socket option). On Linux the
+decompression use a thread pool), so it uses mostly one CPU core. To use more
+cores you can run multiple instances listening on the same address by passing
+the `--reuse-port` option (which sets the `SO_REUSEPORT` socket option). On
+Linux the
 kernel then load-balances incoming connections across all instances. In Docker,
 run the instances with `--network=host` so they share the host's network stack.
 
@@ -424,17 +427,17 @@ Monitoring
 With `metrics.enabled: true` (and the `otel` extra installed) both programs
 export OpenTelemetry metrics over OTLP/gRPC – to `metrics.endpoint`, the
 `OTEL_EXPORTER_OTLP_ENDPOINT` environment variable, or `localhost:4317`. Setting
-`OTEL_SDK_DISABLED=true` turns them off. Metrics can be turned on only in a
-config file, not with a command-line option. Neither program sets the
+`OTEL_SDK_DISABLED=true` turns them off. Neither program sets the
 `host.name` resource attribute, so that the collector's resource detection can
 fill it in; where that does not work (e.g. a container without host networking)
 set it with `metrics.host_name` or the `LOGLINE_HOST_NAME` environment
 variable. An importable Grafana dashboard and notes on the expected collector
 setup live in [grafana/](grafana/).
 
-The most useful agent metrics are `logline.agent.shipping_lag` (bytes not on
-the server yet), `logline.agent.shipping_delay` (seconds a file has had bytes
-waiting) and `logline.agent.segments_abandoned`; the server reports
+The most useful agent metrics are `logline.agent.shipping_lag` (the most bytes
+of any one file not on the server yet), `logline.agent.shipping_delay` (the
+longest time any file has had bytes waiting) and
+`logline.agent.segments_abandoned`; the server reports
 `logline.server.connections`, `logline.server.protocol_errors`,
 `logline.server.auth_failures` and the bytes it receives and writes.
 
