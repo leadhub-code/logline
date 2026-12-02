@@ -39,7 +39,8 @@ Features
 --------
 
 - **Live tailing** – new lines show up on the server within about a second
-  (after a rotation, the new file starts streaming about 10 seconds later).
+  (after a rotation without a [rotation marker](#rotation-markers), the new
+  file starts streaming about 10 seconds later).
 - **Rotation-aware** – follows files across rotations and keeps the rotated
   segments on the server; optional [rotation markers](#rotation-markers) let a
   rotation tool choose their names, and self-rotating sources such as Docker's
@@ -52,8 +53,8 @@ Features
   smaller.
 - **Observable** – optional OpenTelemetry metrics and a ready-made
   [Grafana dashboard](grafana/).
-- **Simple** – pure Python and `asyncio`; the agent needs Python 3.9+ and only
-  PyYAML, the server Python 3.11+, PyYAML and, before Python 3.14,
+- **Simple** – Python and `asyncio`; the agent needs Python 3.9+ and only
+  PyYAML, the server Python 3.11+, PyYAML, msgspec and, before Python 3.14,
   `backports.zstd`. OpenTelemetry packages are optional.
 
 Quick start
@@ -122,9 +123,11 @@ docker run -p 5645:5645 -v /srv/logline:/data logline-server --dest /data --clie
 ```
 
 With a config file, mount it and point `CONF_FILE` at it, for example
-`-v /etc/logline:/conf -e CONF_FILE=/conf/server.yaml`. To export metrics from
-the container, set `metrics.endpoint` (or `OTEL_EXPORTER_OTLP_ENDPOINT`) to
-the collector, since `localhost` is the container itself.
+`-v /etc/logline:/conf -e CONF_FILE=/conf/server.yaml`. Metrics can be turned on
+only in a config file (`metrics.enabled`). To export them from the container,
+set `metrics.endpoint` (or `OTEL_EXPORTER_OTLP_ENDPOINT`) to the collector,
+since `localhost` is the container itself, and see [Monitoring](#monitoring)
+for `metrics.host_name`.
 
 How the mirror looks
 --------------------
@@ -210,7 +213,7 @@ dest: /srv/logline
 tls:
   cert: fullchain.pem
   key: privkey.pem
-  # key_password_file: key-password
+  # key_password_file: key-password  # or key_password, see below
 
 client_token_hashes:
   - <sha1-hex-of-the-client-token>
@@ -225,7 +228,12 @@ log:
 metrics:
   enabled: true
   endpoint: http://localhost:4317
+  # host_name: logs.example.com   # see "Monitoring"
 ```
+
+The password of an encrypted TLS key is taken from the first of:
+`--tls-key-password-file`, `tls.key_password_file`, `tls.key_password` and the
+`TLS_KEY_PASSWORD` environment variable.
 
 Authentication
 --------------
@@ -305,7 +313,8 @@ in detail in [Protocol.md](Protocol.md).
 
 A rotation tool can control the names of the rotated segments through the file
 names it uses. The agent watches the names of the files in the log's directory
-(it never reads their contents). When it finds one of the names below, it
+(it reads a file only to [adopt](#agent-restarts) it at start). When it finds
+one of the names below, it
 copies the timestamp and the hash from it instead of inventing its own, so the
 mirror uses the same names as the tool's archive:
 
@@ -330,6 +339,27 @@ The agent tails every file its `scan` globs match, so keep them from matching
 these names: use patterns like `/var/log/*.log` rather than `/var/log/*`, or
 add an `exclude` such as `/var/log/*.lh-logrotate-*`. Otherwise the renamed log
 would be shipped a second time as a separate file.
+
+### Agent restarts
+
+A rotated log that is still named `foo.log.<iso_dt>.lh-logrotate-waiting` when
+the agent starts is adopted before the new live file is shipped, oldest first:
+the agent continues the server's `foo.log.<iso_dt>` copy, renames the server's
+`foo.log` to it when that holds the start of the rotated file, or sends the
+file from the beginning (but not once the rotation tool has compressed it).
+Rotated files without markers are not adopted. The details are in
+[Protocol.md](Protocol.md#agent-restarts) and the limits in
+[KNOWN_ISSUES.md](KNOWN_ISSUES.md).
+
+### Deleted files during a server outage
+
+When the server is unreachable for a long time, the rotation tool may delete a
+rotated log that the agent has not shipped completely yet. The agent keeps such
+a file open, so that it can still ship it, for
+`abandon_deleted_files_after_seconds` (2 hours by default, counted from the
+first failure in a row), then gives it up so that its disk space is freed. The
+unshipped rest of the file is lost; this is logged as an error and counted in
+the `logline.agent.segments_abandoned` metric.
 
 Ephemeral log sources
 ---------------------
@@ -362,7 +392,9 @@ ephemeral source are unaffected.
 Scaling the server
 ------------------
 
-A single server instance is single-threaded. To use more CPU cores you can run
+A single server instance runs one `asyncio` event loop (only hashing and
+decompression use a thread pool), so it uses about one CPU core. To use more
+cores you can run
 multiple instances listening on the same address by passing the `--reuse-port`
 option (which sets the `SO_REUSEPORT` socket option). On Linux the
 kernel then load-balances incoming connections across all instances. In Docker,
@@ -375,7 +407,8 @@ listening group.
 
 Each instance accepts at most `max_connections` concurrent client connections
 (10 000 by default; set it in the config file or with `--max-connections`).
-Further connections are closed right away and counted as `rejected`. Every
+Further connections are closed right away and counted in the
+`logline.server.connections` metric with `result=rejected`. Every
 connection can hold a socket and a log file open, so the server raises its open
 files limit to fit when the system allows it, and logs a warning when it
 cannot; raise `ulimit -n` (or `LimitNOFILE=` in systemd) in that case.
@@ -391,8 +424,19 @@ Monitoring
 With `metrics.enabled: true` (and the `otel` extra installed) both programs
 export OpenTelemetry metrics over OTLP/gRPC – to `metrics.endpoint`, the
 `OTEL_EXPORTER_OTLP_ENDPOINT` environment variable, or `localhost:4317`. Setting
-`OTEL_SDK_DISABLED=true` turns them off. An importable Grafana dashboard and
-notes on the expected collector setup live in [grafana/](grafana/).
+`OTEL_SDK_DISABLED=true` turns them off. Metrics can be turned on only in a
+config file, not with a command-line option. Neither program sets the
+`host.name` resource attribute, so that the collector's resource detection can
+fill it in; where that does not work (e.g. a container without host networking)
+set it with `metrics.host_name` or the `LOGLINE_HOST_NAME` environment
+variable. An importable Grafana dashboard and notes on the expected collector
+setup live in [grafana/](grafana/).
+
+The most useful agent metrics are `logline.agent.shipping_lag` (bytes not on
+the server yet), `logline.agent.shipping_delay` (seconds a file has had bytes
+waiting) and `logline.agent.segments_abandoned`; the server reports
+`logline.server.connections`, `logline.server.protocol_errors`,
+`logline.server.auth_failures` and the bytes it receives and writes.
 
 ```mermaid
 flowchart LR
