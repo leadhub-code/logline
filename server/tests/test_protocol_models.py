@@ -4,7 +4,7 @@ Tests of the msgspec models that validate the agent's JSON metadata.
 
 from pytest import mark, raises
 
-from logline_server.protocol import DataMeta, Header, ProtocolError, RenameMeta, decode
+from logline_server.protocol import Auth, DataMeta, Header, ProtocolError, RenameMeta, decode
 
 
 def header(**overrides):
@@ -70,3 +70,25 @@ def test_rename_meta_uses_from_and_to():
 def test_instances_are_returned_unchanged():
     meta = DataMeta(offset=0)
     assert decode(meta, DataMeta, 'data') is meta
+
+
+@mark.parametrize('value', [
+    {'client_token': 5},
+    'super-secret-client-token',
+    None,
+], ids=['int-token', 'string-auth', 'null-auth'])
+def test_invalid_auth_is_rejected(value):
+    with raises(ProtocolError) as e:
+        decode(value, Auth, 'auth')
+    assert 'super-secret-client-token' not in str(e.value)
+
+
+@mark.parametrize('value', [
+    {'from': 'a.log'},
+    {'from': 'a.log', 'to': 5},
+    None,
+    ['a.log', 'b.log'],
+], ids=['missing-to', 'int-to', 'null', 'list'])
+def test_invalid_rename_meta_is_rejected(value):
+    with raises(ProtocolError):
+        decode(value, RenameMeta, 'rename')

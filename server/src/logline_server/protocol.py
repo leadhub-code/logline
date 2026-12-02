@@ -54,8 +54,11 @@ def decode(value, model, what):
     instance; an instance is returned as it is. Raise ProtocolError otherwise.
 
     Validation is strict (no conversions: ``true`` is not an int, ``"5"`` is not
-    a number). msgspec's error messages name the type and the path, never the
-    value, so a client token cannot end up in the log through them.
+    a number). For the types used here (str, int, nested structs and their
+    constraints) msgspec's error messages name the type and the path, never the
+    value, so a client token cannot end up in the log through them. Literal and
+    Enum fields, tagged unions and ``forbid_unknown_fields`` do quote the value
+    or key, so keep them away from anything that may hold a secret.
     '''
     if isinstance(value, model):
         return value

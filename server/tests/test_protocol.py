@@ -526,3 +526,16 @@ def test_token_with_a_lone_surrogate_fails_authentication(tmp_path, caplog):
     assert 'Unknown client token' in caplog.text
     assert 'super-secret' not in caplog.text
     assert 'Traceback' not in caplog.text
+
+
+@mark.parametrize('metadata', [None, ['app.log', 'app.log.1']], ids=['null', 'list'])
+def test_rename_with_non_object_metadata_is_a_protocol_error(tmp_path, monkeypatch, caplog, metadata):
+    # This used to crash on metadata.get() and end the connection with a traceback.
+    renames = []
+    monkeypatch.setattr(main, 'record_rename', renames.append)
+    with caplog.at_level(logging.DEBUG, logger='logline_server'):
+        writer = drive(make_conf(tmp_path), hello('app.log', b'2026'), frame('rename', metadata))
+    assert [r[0] for r in replies(writer)] == ['ok']
+    assert renames == ['error']
+    assert 'Protocol error' in caplog.text
+    assert 'Failed to handle client' not in caplog.text
