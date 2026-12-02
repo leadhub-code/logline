@@ -11,6 +11,7 @@ from logging.handlers import WatchedFileHandler
 import lzma
 import os
 from reprlib import repr as smart_repr
+import socket
 from ssl import Purpose, create_default_context
 from time import monotonic as monotime
 import zlib
@@ -47,6 +48,14 @@ logger = getLogger(__name__)
 # since the agent only sends data when the watched log grows.
 handshake_timeout = 30
 
+# Established connections may stay idle indefinitely, so the server needs TCP
+# keepalive to notice a peer that vanished without closing the connection (a
+# rebooted or partitioned agent host). Without it such half-open connections
+# pile up forever, each holding an open fd on its target file.
+keepalive_idle_seconds = 60
+keepalive_interval_seconds = 10
+keepalive_probes = 6
+
 # Upper bounds on a single frame, so that a client cannot make the server
 # allocate unbounded memory. The metadata and data sizes are checked before the
 # frame is read, the decompressed size while it is decompressed. The agent sends
@@ -64,6 +73,12 @@ frame_read_timeout = 300
 # max_connections only after it, so it bounds how long a client can hold a
 # socket without being counted. asyncio's default is 60 s.
 ssl_handshake_timeout = 15
+
+# Largest `prefix.length` accepted in a handshake. The server reads and hashes
+# that much of the target, so it must be bounded. It equals the agent's
+# ADOPT_VERIFY_MAX_BYTES (agent/logline_agent/coordinator.py), the largest
+# prefix the agent sends.
+max_prefix_length = 16 * 1024 * 1024
 
 # Largest number of digits accepted for a size in a command line, to reject
 # absurd values before converting them to int.
@@ -225,6 +240,7 @@ async def handle_client(conf, reader, writer):
     addr = writer.get_extra_info('peername')
     try:
         logger.debug('New client has connected: %s', addr)
+        enable_keepalive(writer.get_extra_info('socket'))
         try:
             command, metadata, data = await wait_for(recv_command(reader, first=True), timeout=handshake_timeout)
         except ReceivedHTTPRequestError:
@@ -251,6 +267,9 @@ async def handle_client(conf, reader, writer):
         prefix_length = prefix.get('length')
         if not isinstance(prefix_length, int) or isinstance(prefix_length, bool) or prefix_length < 0:
             raise ProtocolError(f'Invalid prefix length: {smart_repr(prefix_length)}')
+        if prefix_length > max_prefix_length:
+            record_protocol_error('frame_too_large')
+            raise ProtocolError(f'Prefix length {prefix_length} exceeds the maximum of {max_prefix_length}')
         prefix_sha1 = prefix.get('sha1')
         if not isinstance(prefix_sha1, str):
             raise ProtocolError(f'Invalid prefix sha1: {smart_repr(prefix_sha1)}')
@@ -323,9 +342,9 @@ async def serve_client(conf, reader, writer, dst_dir, target, prefix_length):
         # Report the current length and prefix hash; never rotate. The agent
         # decides what to do from this (resume, or seal a stale file first).
         if f is not None:
-            f.seek(0)
-            f_prefix = f.read(prefix_length)
-            prefix_sha1 = sha1_b64(f_prefix) if f_prefix else None
+            # Up to max_prefix_length (16 MiB) to read and hash: do it in a
+            # thread so that it does not block the other connections.
+            prefix_sha1 = await to_thread(hash_prefix, f, prefix_length)
             f.seek(0, SEEK_END)
             length = f.tell()
         else:
@@ -347,7 +366,11 @@ async def serve_client(conf, reader, writer, dst_dir, target, prefix_length):
                         raise ProtocolError(
                             'First append to a new target {} must be at offset 0, got {!r}'.format(dst_path, offset))
                     logger.info('Creating new target: %s', dst_path)
-                    f = dst_path.open('wb+')
+                    # Without O_TRUNC: another connection may have created and
+                    # written the target since this one's handshake; truncating
+                    # would discard those bytes. apply_data then rejects the
+                    # offset 0 frame against the real size.
+                    f = os.fdopen(os.open(dst_path, os.O_RDWR | os.O_CREAT, 0o666), 'rb+')
                 await apply_data(f, dst_path, metadata, data)
                 await send_reply(writer, 'ok', None)
             elif command == 'rename':
@@ -399,9 +422,16 @@ async def apply_data(f, dst_path, metadata, data):
     offset = metadata.get('offset')
     if not isinstance(offset, int) or isinstance(offset, bool):
         raise ProtocolError(f'Invalid data offset: {smart_repr(offset)}')
-    if offset != f.tell():
+    # Compare with the file's real size, not this fd's position. Another
+    # connection to the same target (a stale one the agent abandoned while a
+    # frame was still in flight, or a second agent) may have appended since this
+    # fd last wrote; trusting the fd position would overwrite those bytes, or,
+    # if the file shrank, write past the end and leave a NUL-filled hole.
+    size = os.fstat(f.fileno()).st_size
+    if offset != size:
         record_protocol_error('offset_mismatch')
-        raise ProtocolError(f'Unexpected data offset: client sent {smart_repr(offset)}, expected {f.tell()}')
+        raise ProtocolError(f'Unexpected data offset: client sent {smart_repr(offset)}, expected {size}')
+    f.seek(size)
     logger.debug('Writing %d bytes at offset %s to file %s (fd: %s)', len(data), f.tell(), dst_path, f.fileno())
     t0 = monotime()
     f.write(data)
@@ -456,6 +486,21 @@ def handle_rename(dst_dir, current_path, f, metadata):
 
     fsync_dir(dst_dir)
     return new_path if fd_follows else current_path
+
+
+def enable_keepalive(sock):
+    '''Turn on TCP keepalive with short timers where the platform supports them.'''
+    if sock is None or not hasattr(sock, 'setsockopt'):
+        return
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        for name, value in (('TCP_KEEPIDLE', keepalive_idle_seconds),
+                            ('TCP_KEEPINTVL', keepalive_interval_seconds),
+                            ('TCP_KEEPCNT', keepalive_probes)):
+            if hasattr(socket, name):
+                sock.setsockopt(socket.IPPROTO_TCP, getattr(socket, name), value)
+    except OSError as e:
+        logger.warning('Could not enable TCP keepalive: %r', e)
 
 
 def fsync_dir(path):
@@ -632,6 +677,23 @@ async def send_reply(writer, status, payload):
         writer.write(payload_bytes)
         logger.debug('Sent reply %s %r', status, payload)
     await writer.drain()
+
+
+def hash_prefix(f, length):
+    '''
+    Return the base64 SHA-1 of the first ``length`` bytes of ``f`` (fewer if the
+    file is shorter), or None if that is empty. Reads in chunks to bound memory.
+    '''
+    f.seek(0)
+    h = sha1()
+    hashed = 0
+    while hashed < length:
+        chunk = f.read(min(1024 * 1024, length - hashed))
+        if not chunk:
+            break
+        h.update(chunk)
+        hashed += len(chunk)
+    return b64encode(h.digest()).decode('ascii') if hashed else None
 
 
 def sha1_b64(data):

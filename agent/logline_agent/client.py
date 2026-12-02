@@ -13,6 +13,7 @@ import re
 from socket import getfqdn
 from ssl import Purpose, create_default_context
 from time import monotonic as monotime
+from typing import NamedTuple
 
 from .telemetry import record_bytes_sent, record_connect, record_frame, record_send_duration
 
@@ -30,6 +31,12 @@ class ClientError (Exception):
     pass
 
 
+class PrefixDigest (NamedTuple):
+    '''Length and base64 SHA-1 of a log prefix, to send instead of the prefix itself.'''
+    length: int
+    sha1: str
+
+
 async def connect_to_server(conf, log_path, target, log_prefix):
     '''
     Connect to the server specified in the configuration.
@@ -38,7 +45,9 @@ async def connect_to_server(conf, log_path, target, log_prefix):
     ``directory`` (which the server maps to a destination directory), the explicit
     agent-chosen ``target`` filename to write into, and the log file prefix.
     '''
-    assert isinstance(log_prefix, bytes)
+    assert isinstance(log_prefix, (bytes, PrefixDigest))
+    if isinstance(log_prefix, bytes):
+        log_prefix = PrefixDigest(len(log_prefix), sha1_b64(log_prefix))
     assert isinstance(target, str)
     assert isinstance(conf.client_token, str)
     logger.debug('Connecting to %s:%s', conf.server_host, conf.server_port)
@@ -62,8 +71,8 @@ async def connect_to_server(conf, log_path, target, log_prefix):
         'directory': str(Path(log_path).parent),
         'target': target,
         'prefix': {
-            'length': len(log_prefix),
-            'sha1': sha1_b64(log_prefix),
+            'length': log_prefix.length,
+            'sha1': log_prefix.sha1,
         },
         'auth': {
             'client_token': conf.client_token,

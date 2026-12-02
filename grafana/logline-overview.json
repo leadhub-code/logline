@@ -272,7 +272,7 @@
       },
       "gridPos": {
         "h": 6,
-        "w": 12,
+        "w": 6,
         "x": 12,
         "y": 1
       },
@@ -320,6 +320,71 @@
           },
           "expr": "sum(rate(logline_agent_bytes_sent_wire_total{host_name=~\"$host\"}[$__rate_interval]))",
           "legendFormat": "wire (compressed)"
+        }
+      ]
+    },
+    {
+      "type": "stat",
+      "id": 22,
+      "title": "Shipping delay (max)",
+      "description": "Longest time any tailed file has had bytes pending shipment, across the selected hosts. Keeps growing while a file cannot be shipped (e.g. during a server outage); 0 when everything is shipped. The agent's own log is left out, as it is shipped once a minute on purpose.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 6,
+        "x": 18,
+        "y": 1
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 60
+              },
+              {
+                "color": "red",
+                "value": 900
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "area",
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "max(logline_agent_shipping_delay_seconds{host_name=~\"$host\"})",
+          "legendFormat": "delay"
         }
       ]
     },
@@ -1181,6 +1246,59 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "expr": "topk(10, histogram_quantile(0.95, sum by (le, host_name) (rate(logline_agent_send_duration_seconds_bucket{host_name=~\"$host\"}[$__rate_interval]))))",
+          "legendFormat": "{{host_name}}"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "id": 23,
+      "title": "Shipping delay by host (top 10)",
+      "description": "Hosts whose files have had bytes pending shipment for the longest time. topk keeps it readable as the fleet grows; narrow with the Host variable.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${DS_PROMETHEUS}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 8,
+        "x": 0,
+        "y": 44
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 0,
+            "lineWidth": 1
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "last",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
+          "expr": "topk(10, max by (host_name) (logline_agent_shipping_delay_seconds{host_name=~\"$host\"}))",
           "legendFormat": "{{host_name}}"
         }
       ]

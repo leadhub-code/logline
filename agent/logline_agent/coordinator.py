@@ -18,15 +18,17 @@ rename's ack before it starts the new live segment.
 '''
 
 import asyncio
-from asyncio import create_task
+from asyncio import IncompleteReadError, create_task, to_thread
+from base64 import b64encode
 from datetime import datetime, timezone
 from glob import glob
+from hashlib import sha1
 from logging import getLogger
 from os import fstat
 from pathlib import Path
 from time import monotonic
 
-from .client import sha1_b64
+from .client import ClientError, PrefixDigest, sha1_b64
 from .marker_watcher import MarkerWatcher
 from .telemetry import record_bytes_read, record_rotation, record_segment_abandoned, register_lag_source, unregister_lag_source
 
@@ -34,6 +36,24 @@ from .telemetry import record_bytes_read, record_rotation, record_segment_abando
 logger = getLogger(__name__)
 
 CHUNK_SIZE = 2 ** 20
+
+# Failures of an adoption attempt that are worth retrying: network and server
+# availability problems, as opposed to a bug or a deliberate refusal.
+ADOPT_RETRYABLE_ERRORS = (OSError, asyncio.TimeoutError, IncompleteReadError, ClientError)
+
+# How many times an adoption attempt that failed with one of them is retried.
+# An unreachable server is waited for inside the reconnect loop, so these
+# failures come from a server that answered: a dropped connection or a restart
+# passes quickly, while a permanent rejection (the server only ever closes the
+# connection) must not block the path's live file forever. With the reconnect
+# backoff this is about 4 minutes.
+ADOPT_MAX_RETRIES = 10
+
+# How much of a server copy adoption compares with the local file before it
+# renames or appends to that copy. The handshake prefix (50 bytes) is not
+# enough: two inodes of one log often start with the same banner line. The
+# server rejects a larger prefix (max_prefix_length in logline_server.main).
+ADOPT_VERIFY_MAX_BYTES = 16 * 2 ** 20
 
 # A failed reconnect must never permanently orphan a file: retry with a
 # capped exponential backoff so a transient server outage (a rolling restart
@@ -90,8 +110,10 @@ class Segment:
         self._pending_seal = None        # (seal_name, is_orphan, iso_dt) once requested
         self._sealed = asyncio.Event()   # set after the seal rename is acked
         self._no_resume = False          # ephemeral orphan closing: fail closed, never reconnect
+        self._adopted = False            # resumed by adopt(): start in the closing phase
         self.task = None
-        self._lag = 0                    # bytes readable but not yet shipped
+        self._acked = 0                  # bytes of this inode the server has confirmed
+        self._caught_up_at = monotonic()  # when everything readable was last shipped
 
     # -- coordinator-facing API --------------------------------------------
 
@@ -114,11 +136,12 @@ class Segment:
     # -- lifecycle ---------------------------------------------------------
 
     async def run(self):
-        register_lag_source(id(self), lambda: self._lag)
+        register_lag_source(id(self), self._shipping_lag, self._shipping_delay)
         try:
-            await self._connect()
-            await self._live_phase()
-            await self._do_seal()
+            if not self._adopted:
+                await self._connect()
+                await self._live_phase()
+                await self._do_seal()
             await self._closing_phase()
         except asyncio.CancelledError:
             raise
@@ -130,6 +153,91 @@ class Segment:
             logger.exception('Segment %s (target %s) failed: %r', self.file_path, self.target, e)
         finally:
             self._close()
+
+    async def adopt(self, basename, iso_dt, only_if_shipped=False):
+        '''
+        Take over a rotated inode that lh-logrotate set aside as
+        ``<basename>.<iso_dt>.lh-logrotate-waiting`` before this agent process
+        started: either a previous process sealed it and died while draining it,
+        or the rotation happened while no agent was running.
+
+        Find the server's copy of this inode and continue draining it into
+        ``<basename>.<iso_dt>``: under the sealed name if it was already sealed,
+        under the live name (renamed to the sealed name first) if the rotation
+        happened while the agent was down, or from scratch if nothing of it was
+        ever shipped. Must run before the new live segment connects, which would
+        otherwise seal the old inode's server copy aside as an orphan and lose its
+        trailing bytes. Return False (and leave the server alone) when the sealed
+        name holds a different file, or, with ``only_if_shipped``, when the
+        server holds no copy of this inode at all. ``only_if_shipped`` may be a
+        callable; it is then evaluated only when that decision is made, which
+        can be long after the call if the server is unreachable.
+        '''
+        seal_name = '{}.{}'.format(basename, iso_dt)
+        self._pending_seal = (seal_name, False, iso_dt)
+        self.role_live = False
+        self._adopted = True
+        self.target = seal_name
+        await self._reconnect()
+        if self.conn.header_reply['length'] > 0:
+            if not await self._server_copy_is_ours():
+                logger.warning('Not adopting %s: %s on the server holds a different file',
+                               self.file_path, seal_name)
+                return False
+            logger.info('Adopted %s: resuming sealed %s at %d', self.file_path, seal_name,
+                        self.conn.header_reply['length'])
+        else:
+            self.target = basename
+            await self._reconnect()
+            if self.conn.header_reply['length'] > 0 and await self._server_copy_is_ours():
+                # The rotation happened while no agent was running: the live name
+                # still holds this inode's copy. Seal it, as the agent would have.
+                await self._rename(basename, seal_name)
+                self.target = seal_name
+                logger.info('Adopted %s: sealed %s as %s at %d', self.file_path, basename, seal_name,
+                            self.conn.header_reply['length'])
+            elif only_if_shipped() if callable(only_if_shipped) else only_if_shipped:
+                return False
+            else:
+                self.target = seal_name
+                await self._reconnect()
+                logger.info('Adopted %s: nothing was shipped, sending it as %s', self.file_path, seal_name)
+        self._resume_at(self.conn.header_reply['length'])
+        return True
+
+    async def _server_copy_is_ours(self):
+        '''
+        Whether the target the server just reported is a prefix of this inode,
+        compared over its whole length (up to ``ADOPT_VERIFY_MAX_BYTES``) by
+        handshaking once more with that much of the file as the prefix. Leaves
+        ``self.conn`` connected to the same target.
+        '''
+        length = self.conn.header_reply['length']
+        if length > fstat(self.file_stream.fileno()).st_size or not self._remote_is_ours():
+            return False
+        if length <= len(self._handshake_prefix):
+            return True
+        # Hash the head in chunks in a thread and send only its digest: up to
+        # 16 MiB per adopted file must neither sit in memory nor block the loop
+        # (lh-logrotate rotates all logs at once, so many files adopt at once).
+        head = await to_thread(self._hash_head, min(length, ADOPT_VERIFY_MAX_BYTES))
+        self.conn.close()
+        self.conn = await self.server(log_path=self.file_path, target=self.target, log_prefix=head)
+        reply = self.conn.header_reply
+        return reply['length'] >= head.length and reply.get('prefix_sha1') == head.sha1
+
+    def _hash_head(self, length):
+        '''The digest of the first ``length`` bytes of the file (fewer if it is shorter).'''
+        self.file_stream.seek(0)
+        h = sha1()
+        hashed = 0
+        while hashed < length:
+            chunk = self.file_stream.read(min(CHUNK_SIZE, length - hashed))
+            if not chunk:
+                break
+            h.update(chunk)
+            hashed += len(chunk)
+        return PrefixDigest(hashed, b64encode(h.digest()).decode('ascii'))
 
     async def _live_phase(self):
         while self._pending_seal is None:
@@ -231,7 +339,7 @@ class Segment:
                 and (server_length > local_length
                      or reply.get('prefix_sha1') != sha1_b64(prefix[:server_length]))):
             await self._seal_stale_remote(prefix, server_length)
-        self.file_stream.seek(self.conn.header_reply['length'])
+        self._resume_at(self.conn.header_reply['length'])
 
     async def _seal_stale_remote(self, prefix, server_length):
         '''
@@ -289,7 +397,7 @@ class Segment:
             pos = self.file_stream.tell()
             chunk = self.file_stream.read(CHUNK_SIZE)
             if not chunk:
-                self._lag = 0
+                self._caught_up_at = monotonic()
                 # The server has everything readable. After a failure we only
                 # get here through a successful reconnect, so shipping works.
                 self._failing_since = None
@@ -306,14 +414,14 @@ class Segment:
                 logger.warning('send_data on %s (target %s) failed: %r; reconnecting',
                                self.file_path, self.target, e)
                 await self._reconnect()
-                self.file_stream.seek(self.conn.header_reply['length'])
+                self._resume_at(self.conn.header_reply['length'])
                 return sent_any
             self._failing_since = None
             # Count only after a successful send: a failed send seeks back and
             # re-reads these bytes, so counting post-send avoids double-counting.
             record_bytes_read(len(chunk))
             sent_any = True
-            self._lag = self._stream_lag()
+            self._acked = pos + len(chunk)
 
     async def _rename(self, src, dst, fail_closed=False):
         retry_delay = 0
@@ -371,7 +479,7 @@ class Segment:
         self.target = target
         await self._reconnect()
         length = self.conn.header_reply['length']
-        self.file_stream.seek(length)
+        self._resume_at(length)
         return length
 
     def _remote_is_ours(self):
@@ -407,12 +515,28 @@ class Segment:
         self.file_stream.seek(0)
         return self.file_stream.read(self.conf.prefix_length_bytes)
 
-    def _stream_lag(self):
-        '''Bytes appended to the inode but not yet read by this segment.'''
+    def _resume_at(self, length):
+        '''Continue reading where the server's copy of the target ends.'''
+        self.file_stream.seek(length)
+        self._acked = length
+
+    def _shipping_lag(self):
+        '''
+        Bytes of this inode the server has not confirmed yet. Measured against the
+        file size rather than the read position, so it keeps growing while the
+        segment is stuck reconnecting instead of reporting the last value.
+        '''
         try:
-            return max(0, fstat(self.file_stream.fileno()).st_size - self.file_stream.tell())
-        except OSError:
+            return max(0, fstat(self.file_stream.fileno()).st_size - self._acked)
+        except (OSError, ValueError):
             return 0
+
+    def _shipping_delay(self):
+        '''Seconds since this segment last had nothing left to ship, or 0 when caught up.'''
+        if self.is_own_log or not self._shipping_lag():
+            # The agent's own log is shipped only once a minute on purpose.
+            return 0
+        return monotonic() - self._caught_up_at
 
     def _close(self):
         unregister_lag_source(id(self))
@@ -450,6 +574,7 @@ class PathCoordinator:
     async def run(self):
         marker_task = create_task(self.markers.run())
         try:
+            await self._adopt_waiting()
             while True:
                 self._reap_closing()
                 if self.live is not None and self.live.task is not None and self.live.task.done():
@@ -473,6 +598,80 @@ class PathCoordinator:
                 if seg is not None and seg.task is not None:
                     seg.task.cancel()
                     await _cancel(seg.task)
+
+    async def _adopt_waiting(self):
+        '''
+        On start, finish shipping rotated inodes a previous agent process left
+        behind (see ``Segment.adopt``). Every ``.waiting`` marker present now is
+        marked consumed, adopted or not, so a later rotation never reuses its
+        ``<iso_dt>``.
+        '''
+        self.markers.scan()
+        # Oldest first: a newer rotation's file must not claim the live target
+        # that still holds an older rotation's copy.
+        for iso_dt in sorted(self.markers.waiting_isos):
+            self.consumed_isos.add(iso_dt)
+            waiting = self.file_path.parent / '{}.{}.lh-logrotate-waiting'.format(self.basename, iso_dt)
+            try:
+                f = waiting.open('rb')
+            except OSError as e:
+                if not isinstance(e, FileNotFoundError):
+                    logger.warning('Cannot open %s to adopt it: %r', waiting, e)
+                continue
+            seg = self._make_segment(f, fstat(f.fileno()).st_ino, target=self.basename, role_live=False)
+            try:
+                adopted = await self._adopt_with_retries(seg, iso_dt, waiting)
+            except asyncio.CancelledError:
+                seg._close()
+                raise
+            if adopted:
+                seg.start()
+                self.closing.add(seg)
+            else:
+                seg._close()
+
+    async def _adopt_with_retries(self, seg, iso_dt, waiting):
+        '''
+        Run ``seg.adopt`` and retry it after a transient failure (a dropped
+        connection, a server restart or a connection over its limit), which
+        would otherwise lose the rotation for good: its marker is consumed, and
+        the next live segment would seal the old copy aside as an orphan.
+        Give up on a deleted file, like any segment (``_note_failure``), and
+        after ``ADOPT_MAX_RETRIES`` failed attempts.
+        '''
+        backoff = RECONNECT_BACKOFF_MIN_SECONDS
+        for attempt in range(ADOPT_MAX_RETRIES + 1):
+            try:
+                # Once lh-logrotate has compressed it, the archive is (or soon
+                # will be) searchable, so only finish a copy the server already
+                # holds: its finalized name lets live_cleanup remove it. Sending a
+                # new copy could land after live_cleanup ran and stay as a
+                # duplicate forever. Checked when the decision is made.
+                adopted = await seg.adopt(
+                    self.basename, iso_dt, only_if_shipped=lambda: self.markers.sha13_for(iso_dt) is not None)
+                seg._failing_since = None  # the server answered every handshake
+                return adopted
+            except _EndSegment:
+                return False  # given up on a deleted file; already logged
+            except ADOPT_RETRYABLE_ERRORS as e:
+                error = e
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.exception('Adopting %s failed: %r', waiting, e)
+                return False
+            try:
+                seg._note_failure()
+            except _EndSegment:
+                return False
+            if attempt == ADOPT_MAX_RETRIES:
+                break
+            logger.warning('Adopting %s failed: %r; retrying in %.1fs', waiting, error, backoff)
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, RECONNECT_BACKOFF_MAX_SECONDS)
+        logger.error('Adopting %s failed %d times, last with %r; giving up on it',
+                     waiting, ADOPT_MAX_RETRIES + 1, error)
+        return False
 
     async def _on_new_inode(self, inode):
         f = self.file_path.open('rb')
