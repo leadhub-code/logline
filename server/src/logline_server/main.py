@@ -1,5 +1,5 @@
 from argparse import ArgumentParser
-from asyncio import run, start_server, to_thread, wait_for
+from asyncio import CancelledError, Event, current_task, get_running_loop, run, start_server, to_thread, wait, wait_for
 from base64 import b64encode
 from functools import partial
 import gzip
@@ -11,6 +11,7 @@ from logging.handlers import WatchedFileHandler
 import lzma
 import os
 from reprlib import repr as smart_repr
+from signal import SIGINT, SIGTERM, Signals
 import socket
 from ssl import Purpose, create_default_context
 from time import monotonic as monotime
@@ -85,6 +86,11 @@ max_prefix_length = 16 * 1024 * 1024
 # absurd values before converting them to int.
 max_size_digits = 12
 
+# How long to wait on SIGTERM or SIGINT for the client connections to close.
+# It stays well below the 10 s that `docker stop` waits before it kills the
+# server.
+shutdown_timeout = 5
+
 
 def server_main():
     p = ArgumentParser()
@@ -143,15 +149,63 @@ async def async_main(conf):
     ensure_open_files_limit(conf.max_connections)
     metrics_provider = init_metrics(conf)
     try:
-        server = await create_server(conf)
+        stop = Event()
+        install_stop_handlers(stop)
+        limiter = ConnectionLimiter(conf.max_connections)
+        server = await create_server(conf, limiter)
         logger.info('Listening on %s', ' '.join(str(s.getsockname()) for s in server.sockets))
-        async with server:
-            await server.serve_forever()
+        await stop.wait()
+        # Stop accepting connections, then end the open ones. A frame that is cut
+        # off is not acknowledged, so the agent sends it again after reconnecting.
+        # A connection accepted meanwhile (e.g. its TLS handshake ends only now)
+        # is closed as soon as its handler starts.
+        limiter.stopping = True
+        server.close()
+        await close_clients(limiter.tasks)
+        logger.info('Server stopped')
     finally:
         shutdown_metrics(metrics_provider)
 
 
-async def create_server(conf):
+def install_stop_handlers(stop):
+    '''
+    Set ``stop`` on SIGTERM or SIGINT. Without a handler, SIGTERM would kill the
+    server without closing its connections, and in a container, where the server
+    usually runs as PID 1, the kernel ignores it, so `docker stop` would wait and
+    then kill the server.
+    '''
+    loop = get_running_loop()
+    for sig in (SIGTERM, SIGINT):
+        try:
+            loop.add_signal_handler(sig, stop_on_signal, sig, stop)
+        except NotImplementedError:  # not on Unix
+            pass
+
+
+def stop_on_signal(sig, stop):
+    logger.info('Received %s, shutting down', Signals(sig).name)
+    stop.set()
+    # Restore the default handlers, so that a second Ctrl+C (KeyboardInterrupt)
+    # or SIGTERM ends a shutdown that takes too long.
+    loop = get_running_loop()
+    for s in (SIGTERM, SIGINT):
+        loop.remove_signal_handler(s)
+
+
+async def close_clients(tasks):
+    '''Cancel the client handler tasks and wait until they have closed their connections.'''
+    tasks = list(tasks)
+    if not tasks:
+        return
+    logger.info('Closing %d client connections', len(tasks))
+    for task in tasks:
+        task.cancel()
+    _, pending = await wait(tasks, timeout=shutdown_timeout)
+    if pending:
+        logger.warning('%d client connections did not close within %s s', len(pending), shutdown_timeout)
+
+
+async def create_server(conf, limiter):
     if conf.use_tls:
         ssl_context = create_default_context(purpose=Purpose.CLIENT_AUTH)
         logger.debug('Using TLS; certfile: %s keyfile: %s', conf.tls_cert_file, conf.tls_key_file)
@@ -166,7 +220,6 @@ async def create_server(conf):
             from socket import SO_REUSEPORT  # noqa: F401
         except ImportError:
             raise ConfigurationError('--reuse-port was requested but SO_REUSEPORT is not supported on this platform') from None
-    limiter = ConnectionLimiter(conf.max_connections)
     return await start_server(
         partial(handle_limited_client, conf, limiter),
         conf.bind_host, conf.bind_port,
@@ -214,10 +267,16 @@ class ConnectionLimiter:
         self.max_connections = max_connections
         self.active = 0
         self.last_warning = None
+        # Tasks of the connections being served, to close them on shutdown.
+        self.tasks = set()
+        self.stopping = False
 
 
 async def handle_limited_client(conf, limiter, reader, writer):
     '''Serve a client, or close the connection right away when max_connections are open.'''
+    if limiter.stopping:
+        writer.close()
+        return
     if limiter.active >= limiter.max_connections:
         record_connection('rejected')
         now = monotime()
@@ -229,10 +288,13 @@ async def handle_limited_client(conf, limiter, reader, writer):
         writer.close()
         return
     limiter.active += 1
+    task = current_task()
+    limiter.tasks.add(task)
     try:
         await handle_client(conf, reader, writer)
     finally:
         limiter.active -= 1
+        limiter.tasks.discard(task)
 
 
 async def handle_client(conf, reader, writer):
@@ -285,6 +347,10 @@ async def handle_client(conf, reader, writer):
             raise ProtocolError(f'Invalid target: {smart_repr(target)}')
         await serve_client(conf, reader, writer, dst_dir, target, prefix_length)
 
+    except CancelledError:
+        # The server is shutting down (see close_clients).
+        result = 'shutdown'
+        raise
     except ConnectionClosed:
         # A clean socket close is the normal end of a connection: agents close and
         # reconnect routinely (on every send retry and every rename), so this is
