@@ -4,15 +4,23 @@ number of concurrent connections, frames that never finish arriving, and
 command lines or metadata that cannot be parsed.
 '''
 
-from asyncio import StreamReader, run
+from asyncio import CancelledError, StreamReader, create_task, run, sleep
 import json
 from logging import ERROR, WARNING
+from time import monotonic
 from types import SimpleNamespace
 
 from pytest import fixture, raises
 
 from logline_server import main
-from logline_server.main import ConnectionLimiter, ProtocolError, ensure_open_files_limit, handle_limited_client, recv_command
+from logline_server.main import (
+    ConnectionLimiter,
+    ProtocolError,
+    close_clients,
+    ensure_open_files_limit,
+    handle_limited_client,
+    recv_command,
+)
 
 
 class FakeWriter:
@@ -211,3 +219,29 @@ def test_auth_failures_are_logged_without_traceback(tmp_path, caplog):
     records = [r for r in caplog.records if 'Unknown client token' in r.getMessage()]
     assert len(records) == 1
     assert records[0].exc_info is None
+
+
+def test_close_clients_repeats_a_lost_cancellation():
+    # A handler whose asyncio.wait_for loses the cancellation (before Python
+    # 3.12) keeps serving; close_clients must cancel it again, not wait for
+    # the whole shutdown_timeout.
+    swallowed = []
+
+    async def handler():
+        try:
+            await sleep(10)
+        except CancelledError:
+            swallowed.append(True)
+        await sleep(10)
+
+    async def go():
+        task = create_task(handler())
+        await sleep(0)
+        t0 = monotonic()
+        await close_clients({task})
+        return task, monotonic() - t0
+
+    task, elapsed = run(go())
+    assert swallowed == [True]
+    assert task.cancelled()
+    assert elapsed < 1

@@ -1,5 +1,5 @@
 from argparse import ArgumentParser
-from asyncio import Event, create_task, get_running_loop, run, wait, wait_for
+from asyncio import Event, create_task, get_running_loop, run, wait_for
 from asyncio import TimeoutError as AsyncioTimeoutError
 from functools import partial
 from glob import glob
@@ -10,7 +10,7 @@ from signal import SIGINT, SIGTERM, Signals
 
 from .client import connect_to_server
 from .configuration import Configuration
-from .coordinator import PathCoordinator
+from .coordinator import PathCoordinator, cancel_and_wait
 from .telemetry import init_metrics, set_files_watched_source, shutdown_metrics
 
 
@@ -138,11 +138,7 @@ def stop_on_signal(sig, stop):
 
 async def stop_tasks(tasks):
     '''Cancel the path tasks and wait until they have closed their connections.'''
-    if not tasks:
-        return
-    for task in tasks:
-        task.cancel()
-    _, pending = await wait(tasks, timeout=shutdown_timeout)
+    pending = await cancel_and_wait(tasks, timeout=shutdown_timeout)
     if pending:
         logger.warning('%d path tasks did not stop within %s s', len(pending), shutdown_timeout)
 

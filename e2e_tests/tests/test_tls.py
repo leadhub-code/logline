@@ -11,6 +11,7 @@ from time import monotonic as monotime
 from time import sleep
 
 import pytest
+from test_e2e import terminate_process
 
 
 logger = getLogger(__name__)
@@ -176,9 +177,3 @@ def test_send_log_file_over_tls(tmp_path, twinport, encrypted_key):
             if monotime() - t0 > 15:
                 raise Exception('Deadline exceeded')
             sleep(.2)
-
-
-def terminate_process(p):
-    if p.poll() is None:
-        logger.info('Terminating process %s args: %s', p.pid, ' '.join(p.args))
-        p.terminate()

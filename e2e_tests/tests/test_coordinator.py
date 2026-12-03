@@ -15,7 +15,7 @@ from types import SimpleNamespace
 
 from logline_agent import coordinator as coordinator_module
 from logline_agent.client import connect_to_server
-from logline_agent.coordinator import PathCoordinator
+from logline_agent.coordinator import PathCoordinator, cancel_and_wait
 import logline_server.main as server_main
 from logline_server.main import handle_client, sha1_hex
 import pytest
@@ -64,12 +64,14 @@ async def wait_until(pred, timeout=5.0):
         await asyncio.sleep(0.02)
 
 
-async def cancel(task):
-    task.cancel()
-    try:
-        await task
-    except BaseException:
-        pass
+async def cancel(task, timeout=5.0):
+    '''
+    Cancel ``task`` and wait until it ends, ignoring how it ended. The
+    cancellation is repeated, as the agent does (see cancel_and_wait), and a
+    task that does not end fails the test instead of hanging it.
+    '''
+    if await cancel_and_wait([task], timeout=timeout):
+        raise AssertionError('task did not end within {} s after cancellation'.format(timeout))
 
 
 async def harness(tmp_path, scenario):
@@ -85,7 +87,9 @@ async def harness(tmp_path, scenario):
         await scenario(src, dst, agent_conf)
     finally:
         server.close()
-        await server.wait_closed()
+        # wait_closed() waits for the open connections too; do not hang the test
+        # if one of them does not close.
+        await asyncio.wait_for(server.wait_closed(), timeout=5)
 
 
 def start_coordinator(agent_conf, file_path):
