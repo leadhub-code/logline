@@ -113,7 +113,7 @@ class Segment:
         self._adopted = False            # resumed by adopt(): start in the closing phase
         self.task = None
         self._acked = 0                  # bytes of this inode the server has confirmed
-        self._caught_up_at = monotonic()  # when everything readable was last shipped
+        self._caught_up_at = monotonic()  # a time by which everything written then was shipped
 
     # -- coordinator-facing API --------------------------------------------
 
@@ -393,6 +393,12 @@ class Segment:
     async def _drain_available(self):
         '''Send all currently-readable bytes; return True if anything was sent.'''
         sent_any = False
+        # On a busy file new bytes arrive while each chunk is in flight, so the
+        # loop may never read an empty chunk. Count the segment as caught up as
+        # of the start of a pass once everything readable then is acknowledged,
+        # so the delay is an upper bound on the age of the oldest unshipped byte.
+        pass_started = monotonic()
+        pass_target = fstat(self.file_stream.fileno()).st_size
         while True:
             pos = self.file_stream.tell()
             chunk = self.file_stream.read(CHUNK_SIZE)
@@ -422,6 +428,10 @@ class Segment:
             record_bytes_read(len(chunk))
             sent_any = True
             self._acked = pos + len(chunk)
+            if self._acked >= pass_target:
+                self._caught_up_at = pass_started
+                pass_started = monotonic()
+                pass_target = fstat(self.file_stream.fileno()).st_size
 
     async def _rename(self, src, dst, fail_closed=False):
         retry_delay = 0
@@ -532,7 +542,11 @@ class Segment:
             return 0
 
     def _shipping_delay(self):
-        '''Seconds since this segment last had nothing left to ship, or 0 when caught up.'''
+        '''
+        Seconds since a point by which everything then written had been
+        acknowledged (an upper bound on the age of the oldest unshipped byte),
+        or 0 when caught up.
+        '''
         if self.is_own_log or not self._shipping_lag():
             # The agent's own log is shipped only once a minute on purpose.
             return 0

@@ -659,6 +659,58 @@ def test_shipping_lag_and_delay_keep_growing_while_the_server_is_unreachable(tmp
     run(tmp_path, scenario)
 
 
+def test_shipping_delay_stays_low_while_the_file_grows_during_every_send(tmp_path, monkeypatch):
+    # On a busy file new bytes arrive while each chunk is in flight, so the
+    # agent never reads an empty chunk. The delay used to count from the last
+    # empty read and grew by one second per second although the server was only
+    # one send behind (seen in production on a file written at ~300 KB/s).
+    from logline_agent import telemetry
+    monkeypatch.setattr(telemetry, '_enabled', True)
+    monkeypatch.setattr(telemetry, '_lag_sources', {})
+
+    async def scenario(src, dst, conf):
+        foo = src / 'foo.log'
+        foo.write_bytes(LINE_ONE)
+        busy = [False]
+
+        async def factory(**kwargs):
+            conn = await connect_to_server(conf=conf, **kwargs)
+            send_data = conn.send_data
+
+            async def send_data_while_the_producer_writes(offset, content):
+                await send_data(offset, content)
+                if busy[0]:
+                    with foo.open('ab') as f:
+                        f.write(LINE_TWO)
+
+            conn.send_data = send_data_while_the_producer_writes
+            return conn
+
+        coord = PathCoordinator(conf, foo.resolve(), factory)
+        task = asyncio.create_task(coord.run())
+        d = dst_dir_for(dst, src)
+        try:
+            await wait_until(lambda: (d / 'foo.log').read_bytes() == LINE_ONE)
+            [(lag, delay)] = telemetry._lag_sources.values()
+            busy[0] = True
+            with foo.open('ab') as f:
+                f.write(LINE_TWO)
+            delays = []
+            deadline = monotonic() + 1.5
+            while monotonic() < deadline:
+                delays.append(delay())
+                await asyncio.sleep(0.05)
+            # the server keeps up: it is at most a few lines behind the file
+            assert foo.stat().st_size - (d / 'foo.log').stat().st_size <= 10 * len(LINE_TWO)
+            assert (d / 'foo.log').stat().st_size > len(LINE_ONE) + 20 * len(LINE_TWO)
+            assert max(delays) < 0.5
+        finally:
+            busy[0] = False
+            await cancel(task)
+
+    run(tmp_path, scenario)
+
+
 def waiting_name(iso=ISO):
     return 'foo.log.{}.lh-logrotate-waiting'.format(iso)
 
